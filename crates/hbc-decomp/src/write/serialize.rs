@@ -308,7 +308,12 @@ pub fn build_minimal_modern(
     // two bits are ProhibitInvoke where 0 means ProhibitCall (must use `new`), so a
     // plain callable global needs ProhibitNone, value 2.
     const PROHIBIT_NONE: u8 = 0b10;
-    buf.extend_from_slice(&[0u8, 0, 0, 0, PROHIBIT_NONE]);
+    // v99 dropped one cache byte (36-byte large header, see the parser).
+    if version >= 99 {
+        buf.extend_from_slice(&[0u8, 0, 0, PROHIBIT_NONE]);
+    } else {
+        buf.extend_from_slice(&[0u8, 0, 0, 0, PROHIBIT_NONE]);
+    }
     align4(&mut buf);
 
     // Small header points at the large header. large_ptr = (name << 24) | (ptr &

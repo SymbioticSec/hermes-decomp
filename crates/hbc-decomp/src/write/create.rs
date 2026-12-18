@@ -123,4 +123,31 @@ mod tests {
         assert!(file.function_headers[0].offset() > 0);
         assert_eq!(file.strings.len(), 2);
     }
+
+    // v99 large headers are 36 bytes (v97/v98: 37). The flags byte must come
+    // from offset 35: reading 37 bytes takes the next byte (padding here, the
+    // next header in a real bundle) as flags.
+    #[test]
+    fn create_minimal_v99_large_header_is_36_bytes() {
+        let bytes = create_minimal(&CreateOptions {
+            version: 99,
+            global_body: Vec::new(),
+            strings: vec!["global".into()],
+        })
+        .expect("create v99");
+        let file = BytecodeFile::parse_auto(&bytes).expect("parse created v99 file");
+        assert_eq!(file.header.version, 99);
+        let crate::format::FunctionHeader::Modern(header) = &file.function_headers[0] else {
+            panic!("v99 uses the modern layout");
+        };
+        assert_eq!(header.flags & 0b11, 0b10, "ProhibitNone from byte 35");
+        assert!(file.exception_handlers.is_empty());
+        // The FunctionInfo starts right after the 36-byte header.
+        let large = header.info_offset as usize - 36;
+        assert_eq!(
+            u32::from_le_bytes(bytes[large..large + 4].try_into().unwrap()),
+            header.offset
+        );
+        assert_eq!(bytes[large + 35], header.flags);
+    }
 }

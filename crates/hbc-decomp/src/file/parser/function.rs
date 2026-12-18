@@ -122,8 +122,12 @@ pub fn parse_function_headers(
                 if flags & FLAG_OVERFLOWED != 0 {
                     let large_offset = ((function_name as u64) << MODERN_LARGE_OFFSET_SHIFT)
                         | (offset as u64 & MODERN_LARGE_OFFSET_MASK);
-                    let large_header =
-                        parse_large_header_modern(reader, large_offset as usize, function_id)?;
+                    let large_header = parse_large_header_modern(
+                        reader,
+                        large_offset as usize,
+                        function_id,
+                        header.version,
+                    )?;
                     reader.seek(current_pos + 12)?;
                     FunctionHeader::Modern(large_header)
                 } else {
@@ -178,10 +182,19 @@ fn parse_large_header_legacy(
     Ok(header)
 }
 
+// HBC v99 dropped one of the cache-size bytes from the large header, so it is
+// 36 bytes (eight u32 fields, three cache bytes, flags) instead of v97/v98's
+// 37. Measured on a production v99 bundle: consecutive large headers sit 36
+// bytes apart and the exception table starts at +36; reading 37 took the next
+// header's first byte as `flags`, which invented exception handlers (and the
+// BTreeMap range panic) for overflowed functions.
+const FIRST_VERSION_WITH_SHORT_LARGE_HEADER: u32 = 99;
+
 fn parse_large_header_modern(
     reader: &mut ByteReader<'_>,
     offset: usize,
     function_id: u32,
+    version: u32,
 ) -> Result<ModernFunctionHeader> {
     let current = reader.position();
     reader.seek(offset)?;
@@ -199,10 +212,16 @@ fn parse_large_header_modern(
         read_cache_size: reader.read_u8()?,
         write_cache_size: reader.read_u8()?,
         num_cache_new_object: reader.read_u8()?,
-        private_name_cache_size: reader.read_u8()?,
-        flags: reader.read_u8()?,
+        private_name_cache_size: 0,
+        flags: 0,
         info_offset: 0,
     };
+    // Which cache field v99 dropped is not known (neither is used by the
+    // decompiler); the remaining byte is kept as num_cache_new_object.
+    if version < FIRST_VERSION_WITH_SHORT_LARGE_HEADER {
+        header.private_name_cache_size = reader.read_u8()?;
+    }
+    header.flags = reader.read_u8()?;
 
     // The FunctionInfo (exception handler table, then debug info) is laid out
     // immediately after the large header, 4-byte aligned. HBC >=97 small headers
