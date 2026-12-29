@@ -9,11 +9,47 @@ use std::collections::BTreeMap;
 // key that already has a value is the slot-reuse overwrite (`children = real`
 // then `children = jsx(View, {})`); the earlier value stays.
 pub(super) fn fold_prop_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
+    use crate::transforms::effects::Effects;
+
     let mut objects: BTreeMap<String, Expression> = BTreeMap::new();
-    let mut out = Vec::with_capacity(stmts.len());
+    let mut crossed: BTreeMap<String, Effects> = BTreeMap::new();
+    let mut out: Vec<Statement> = Vec::with_capacity(stmts.len());
     for stmt in stmts {
+        let eff = Effects::of_stmt(&stmt);
+        let mut filled: Option<String> = None;
+        if let Statement::Assign { target, value } = &stmt {
+            if let Some(obj_name) = member_var_target(target) {
+                if objects.contains_key(&obj_name) {
+                    let val_eff = Effects::of_expr(value);
+                    let unsafe_move = val_eff.reads.contains(&Binding::Variable(obj_name.clone()))
+                        || crossed
+                            .get(&obj_name)
+                            .is_some_and(|c| c.conflicts_with(&val_eff));
+                    if unsafe_move {
+                        objects.remove(&obj_name);
+                        crossed.remove(&obj_name);
+                    } else {
+                        filled = Some(obj_name);
+                    }
+                }
+            }
+        }
+        let tracked: Vec<String> = objects.keys().cloned().collect();
+        for name in tracked {
+            if filled.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let binding = Binding::Variable(name.clone());
+            if eff.reads.contains(&binding) || eff.writes.contains(&binding) || has_exit(&stmt) {
+                objects.remove(&name);
+                crossed.remove(&name);
+            } else {
+                crossed.entry(name).or_default().merge(&eff);
+            }
+        }
         match stmt {
             Statement::Let { name, value, kind } => {
+                crossed.remove(&name);
                 if matches!(value, Expression::Object { .. }) {
                     objects.insert(name.clone(), value.clone());
                 } else {
@@ -46,6 +82,7 @@ pub(super) fn fold_prop_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
                     }
                 }
                 if let AssignTarget::Binding(Binding::Variable(name)) = &target {
+                    crossed.remove(name);
                     if matches!(value, Expression::Object { .. }) {
                         objects.insert(name.clone(), value.clone());
                     } else {
@@ -62,6 +99,28 @@ pub(super) fn fold_prop_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
         }
     }
     out
+}
+
+fn has_exit(stmt: &Statement) -> bool {
+    use crate::ir::Visitor;
+    struct ExitFinder(bool);
+    impl<'a> Visitor<'a> for ExitFinder {
+        fn visit_statement(&mut self, s: &'a Statement) {
+            if matches!(
+                s,
+                Statement::Return(_)
+                    | Statement::Throw(_)
+                    | Statement::Break(_)
+                    | Statement::Continue(_)
+            ) {
+                self.0 = true;
+            }
+            self.walk_statement(s);
+        }
+    }
+    let mut finder = ExitFinder(false);
+    finder.visit_statement(stmt);
+    finder.0
 }
 
 fn member_var_target(target: &AssignTarget) -> Option<String> {

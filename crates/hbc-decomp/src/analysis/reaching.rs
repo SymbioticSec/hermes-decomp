@@ -153,6 +153,16 @@ impl BitReachingDefs {
             })
             .collect();
 
+        // All defs made anywhere in each block (even ones overwritten later in
+        // the same block): an exception can throw before the overwrite, so
+        // every def in a protected block can reach its catch handler.
+        let mut all_defs: Vec<Vec<u64>> = vec![vec![0u64; words]; nb];
+        for (d, site) in sites.iter().enumerate() {
+            if let Some(&b) = index.get(&site.block) {
+                all_defs[b][d / 64] |= 1 << (d % 64);
+            }
+        }
+
         let mut ins: Vec<Vec<u64>> = vec![vec![0u64; words]; nb];
         let mut outs: Vec<Vec<u64>> = gen_mask.clone();
 
@@ -174,8 +184,8 @@ impl BitReachingDefs {
                     }
                 }
                 for &s in &exc[b] {
-                    for ((w, i), o) in new_in.iter_mut().zip(&ins[s]).zip(&outs[s]) {
-                        *w |= *i | *o;
+                    for ((w, i), d) in new_in.iter_mut().zip(&ins[s]).zip(&all_defs[s]) {
+                        *w |= *i | *d;
                     }
                 }
                 for (((o, i), k), g) in new_out
@@ -386,8 +396,20 @@ impl ReachingDefs {
                     if let Some(src_in) = reaching_in.get(&src) {
                         new_in.extend(src_in);
                     }
-                    if let Some(src_out) = reaching_out.get(&src) {
-                        new_in.extend(src_out);
+                    if let Some(blk) = cfg.get(src) {
+                        for (i, stmt) in blk.statements.iter().enumerate() {
+                            if let Statement::Assign {
+                                target: AssignTarget::Binding(Binding::Register(r)),
+                                ..
+                            } = stmt
+                            {
+                                new_in.insert(DefSite {
+                                    block: src,
+                                    stmt_index: i,
+                                    register: *r,
+                                });
+                            }
+                        }
                     }
                 }
 

@@ -147,7 +147,9 @@ fn substitute_property_key(key: &PropertyKey, copies: &BTreeMap<u32, Expression>
                 Expression::Value(Value::Constant(Constant::Integer(n))) => {
                     PropertyKey::Index(*n as i64)
                 }
-                Expression::Value(Value::Constant(Constant::Number(n))) if n.fract() == 0.0 => {
+                Expression::Value(Value::Constant(Constant::Number(n)))
+                    if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 =>
+                {
                     PropertyKey::Index(*n as i64)
                 }
                 _ => PropertyKey::Computed(Box::new(subst)),

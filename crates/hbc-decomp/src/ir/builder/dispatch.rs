@@ -91,7 +91,27 @@ fn try_env_handlers(name: &str, inst: &Instruction, env_map: &mut EnvRegMap) -> 
             handle_store_np_to_environment(inst, env_map)
         }
         // Legacy aliases treated as GetEnvironment.
-        "LoadParentNoTraps" | "TypedLoadParent" => handle_get_environment(name, inst, env_map),
+        "LoadParentNoTraps" | "TypedLoadParent" => {
+            // `LoadParentNoTraps dst, obj` loads the prototype of `obj` (used by
+            // ES6 `class extends` to fetch the super constructor before `CallWithNewTarget`).
+            let dst = inst.operands.first().and_then(|o| o.value.as_u32())?;
+            let obj = inst.operands.get(1).and_then(|o| o.value.as_u32())?;
+            Some(FlowResult::Statement(Statement::Assign {
+                target: crate::ir::AssignTarget::Binding(crate::ir::Binding::Register(dst)),
+                value: crate::ir::Expression::call(
+                    crate::ir::Expression::member(
+                        crate::ir::Expression::member(
+                            crate::ir::Expression::Value(crate::ir::Value::Global),
+                            "Object",
+                        ),
+                        "getPrototypeOf",
+                    ),
+                    vec![crate::ir::Expression::Value(crate::ir::Value::Binding(
+                        crate::ir::Binding::Register(obj),
+                    ))],
+                ),
+            }))
+        }
         _ => None,
     }
 }

@@ -454,21 +454,32 @@ fn insert_decls_in_block(
                 else_body,
                 ..
             } => {
+                // `let`/`const` declarations are block-scoped in JS, so sibling
+                // branches must not share newly-declared names (otherwise an
+                // assignment in `else` drops its `let` and throws ReferenceError).
+                let mut then_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     then_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut then_skip,
                 );
+                let mut else_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     else_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut else_skip,
                 );
             }
             Statement::While { body, .. }
@@ -476,16 +487,31 @@ fn insert_decls_in_block(
             | Statement::For { body, .. }
             | Statement::ForIn { body, .. }
             | Statement::ForOf { body, .. } => {
-                insert_decls_in_block(body, write_count, let_declared, params, free_closures, skip);
+                let mut loop_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
+                insert_decls_in_block(
+                    body,
+                    write_count,
+                    let_declared,
+                    params,
+                    free_closures,
+                    &mut loop_skip,
+                );
             }
             Statement::Block(inner) => {
+                let mut block_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     inner,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut block_skip,
                 );
             }
             Statement::TryCatch {
@@ -494,29 +520,41 @@ fn insert_decls_in_block(
                 finally_body,
                 ..
             } => {
+                let mut try_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     try_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut try_skip,
                 );
+                let mut catch_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     catch_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut catch_skip,
                 );
+                let mut finally_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     finally_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut finally_skip,
                 );
             }
             Statement::Switch { cases, default, .. } => {

@@ -103,7 +103,14 @@ pub(super) fn remove_dead_assignments(stmts: Vec<Statement>) -> Vec<Statement> {
                 finally_body,
                 catch_param,
             } => Statement::TryCatch {
-                try_body: remove_dead_assignments(try_body),
+                // Inside a `try` with a `catch` or `finally`, any store before a
+                // throwing operation is observable by the handler, so do not
+                // eliminate stores inside `try_body`.
+                try_body: if catch_body.is_empty() && finally_body.is_empty() {
+                    remove_dead_assignments(try_body)
+                } else {
+                    try_body
+                },
                 catch_body: remove_dead_assignments(catch_body),
                 finally_body: remove_dead_assignments(finally_body),
                 catch_param,
@@ -227,6 +234,15 @@ impl OverwriteIndex {
             }
         }
         debug_assert!(overwrites(&stmts[o], key));
+        // For a named variable (which may be a captured closure slot), any
+        // intervening call/effect between `start` and `o` can read the stored
+        // value (`c = 1; show(); c = 2;`), so treat side-effecting statements
+        // before `o` as potential reads.
+        if matches!(key, Key::Var(_))
+            && stmts[start..o].iter().any(crate::ir::stmt_has_side_effects)
+        {
+            return false;
+        }
         !stmts[start..=o].iter().any(|stmt| uses_key(stmt, key))
     }
 }

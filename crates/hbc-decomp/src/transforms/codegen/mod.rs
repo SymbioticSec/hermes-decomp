@@ -19,7 +19,6 @@ use std::sync::Arc;
 pub(super) fn is_effectively_empty(stmts: &[Statement]) -> bool {
     stmts.iter().all(|s| match s {
         Statement::Block(inner) => inner.is_empty() || is_effectively_empty(inner),
-        Statement::Continue(_) => true,
         _ => false,
     })
 }

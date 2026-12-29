@@ -99,17 +99,75 @@ impl HermesService {
             }
         }
 
-        if !is_dir && !self.write_policy.allow_overwrite && target.exists() {
-            return Err(McpError::invalid_params(
-                format!(
-                    "Refusing to overwrite existing file '{}'; pass --allow-overwrite to allow overwriting",
-                    target.display()
-                ),
-                None,
-            ));
+        // Reject any symlink at the target path (including dangling symlinks,
+        // for which `Path::exists()` returns false and `fs::write` would follow
+        // them outside `--allow-write-dir`).
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(McpError::invalid_params(
+                    format!("Refusing to write through symlink '{}'", target.display()),
+                    None,
+                ));
+            }
+            if !is_dir && !self.write_policy.allow_overwrite {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Refusing to overwrite existing file '{}'; pass --allow-overwrite to allow overwriting",
+                        target.display()
+                    ),
+                    None,
+                ));
+            }
         }
 
         Ok(target)
+    }
+
+    /// Write bytes safely after `validate_write_path`: uses `create_new(true)`
+    /// when overwrite is disallowed (closing check-then-write races and
+    /// refusing dangling symlinks atomically), or writes to a sibling temp file
+    /// and renames when overwrite is allowed.
+    pub(crate) fn write_file_safely(&self, target: &Path, bytes: &[u8]) -> Result<(), McpError> {
+        use std::io::Write;
+        if let Ok(meta) = std::fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                return Err(McpError::invalid_params(
+                    format!("Refusing to write through symlink '{}'", target.display()),
+                    None,
+                ));
+            }
+        }
+        if !self.write_policy.allow_overwrite {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            f.write_all(bytes)
+                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            return Ok(());
+        }
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+        let tmp = parent.join(format!(
+            ".{file_name}.hermes-mcp-tmp-{}",
+            std::process::id()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| McpError::internal_error(format!("write temp: {e}"), None))?;
+        if let Err(e) = f.write_all(bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(McpError::internal_error(format!("write: {e}"), None));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(McpError::internal_error(format!("rename: {e}"), None));
+        }
+        Ok(())
     }
 
     // Every tool body runs through one of these two, so this is the single
@@ -177,11 +235,11 @@ fn resolve_for_containment(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    // Walk up to the deepest existing ancestor so symlinks in parent directories
-    // cannot bypass `allow_write_dir`.
+    // Walk up to the deepest existing ancestor (using `symlink_metadata` so a
+    // dangling symlink is noticed rather than skipped as non-existent).
     let mut suffix = Vec::new();
     let mut cur = path;
-    while !cur.exists() {
+    while std::fs::symlink_metadata(cur).is_err() {
         if let Some(name) = cur.file_name() {
             suffix.push(name.to_os_string());
         } else {

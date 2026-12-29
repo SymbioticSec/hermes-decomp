@@ -79,6 +79,7 @@ impl<'a> ClassAnalyzer<'a> {
         // and a module with two bindings of one name does not parse. Fold the
         // register-keyed builder into the named one first.
         self.merge_same_named_builders();
+        self.leave_classes_with_replaced_prototype(&stmts);
         self.leave_classes_without_constructor();
         self.make_class_names_distinct(&stmts);
 
@@ -139,6 +140,49 @@ impl<'a> ClassAnalyzer<'a> {
     pub(super) fn analyze_nested(&mut self, stmts: Vec<Statement>) -> Vec<Statement> {
         let mut nested = ClassAnalyzer::new(self.file, self.format, self.options, self.closure_ctx);
         nested.analyze(stmts)
+    }
+
+    // ES6 `class` declarations have a non-writable `.prototype`, so any
+    // constructor whose `.prototype` is directly replaced by a non-consumed
+    // assignment (e.g. `hooks.prototype = prototype;` in Moment) must stay a
+    // plain function rather than becoming `class`.
+    fn leave_classes_with_replaced_prototype(&mut self, stmts: &[Statement]) {
+        let mut replaced_protos: HashSet<String> = HashSet::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if self.consumed.contains(&idx) {
+                continue;
+            }
+            if let Statement::Assign {
+                target: AssignTarget::Member { object, property },
+                ..
+            } = stmt
+            {
+                if property == "prototype" {
+                    if let Some(name) = extract_name(object) {
+                        replaced_protos.insert(name);
+                    }
+                }
+            }
+        }
+        if replaced_protos.is_empty() {
+            return;
+        }
+        let classes = &self.classes;
+        let markers = &self.markers;
+        let consumed = &mut self.consumed;
+        self.class_indices.retain(|key, indices| {
+            let name = classes.get(key).map(|b| b.name.as_str());
+            let keep = !replaced_protos.contains(key)
+                && !name.is_some_and(|n| replaced_protos.contains(n));
+            if !keep {
+                for idx in indices.iter().filter(|idx| !markers.contains(*idx)) {
+                    consumed.remove(idx);
+                }
+            }
+            keep
+        });
+        self.classes
+            .retain(|key, b| !replaced_protos.contains(key) && !replaced_protos.contains(&b.name));
     }
 
     // `Foo.prototype.m = fn` in a function that did not create `Foo` patches a
@@ -266,17 +310,16 @@ impl<'a> ClassAnalyzer<'a> {
         let mut candidates = HashSet::new();
 
         for stmt in stmts {
-            // Look for Foo.prototype usage
+            // Look for Foo.prototype.method = ... usage. Do NOT treat a direct
+            // `Foo.prototype = value` replacement alone as class evidence: ES5
+            // factories (like Moment's `hooks`) replace `.prototype`, which
+            // throws on an ES6 `class` because `class.prototype` is read-only.
             if let Statement::Assign {
-                target: AssignTarget::Member { object, property },
+                target: AssignTarget::Member { object, .. },
                 ..
             } = stmt
             {
-                if property == "prototype" {
-                    if let Some(name) = extract_name(object) {
-                        candidates.insert(name);
-                    }
-                } else if let Expression::Member {
+                if let Expression::Member {
                     object: inner,
                     property: PropertyKey::Ident(prop),
                     ..

@@ -146,7 +146,7 @@ var _h = globalThis.__hermesDecompHooks = globalThis.__hermesDecompHooks || {{
   getStack: function () {{
     if (!OPTS.stackTrace) return "";
     try {{ throw new Error("trace"); }} catch (e) {{
-      return (e.stack || "").split("\\n").slice(1, 12).join("\\n");
+      return (e.stack || "").split("\n").slice(1, 12).join("\n");
     }}
   }},
   registerHook: function (moduleId, cfg) {{
@@ -173,9 +173,12 @@ var _h = globalThis.__hermesDecompHooks = globalThis.__hermesDecompHooks || {{
       }}
       // Only wrap functions and non-null objects with Proxy; primitives must use
       // Object.defineProperty so typeof, ===, and truthiness remain intact.
-      if (OPTS.useProxy && typeof Proxy !== "undefined" && orig !== null && (typeof orig === "function" || typeof orig === "object")) {{
+      // Check property descriptor first: getter-only exports reject plain assignment.
+      var desc = Object.getOwnPropertyDescriptor(exp, name);
+      var isGetterOnly = desc && typeof desc.get === "function" && !desc.set;
+      if (OPTS.useProxy && typeof Proxy !== "undefined" && orig !== null && (typeof orig === "function" || typeof orig === "object") && (!isGetterOnly || desc.configurable)) {{
         try {{
-          exp[name] = new Proxy(orig, {{
+          var proxied = new Proxy(orig, {{
             apply: function (targetFn, thisArg, args) {{
               if (OPTS.onCall) {{
                 var argStr = "";
@@ -194,6 +197,15 @@ var _h = globalThis.__hermesDecompHooks = globalThis.__hermesDecompHooks || {{
               return Reflect.set(targetObj, prop, value, receiver);
             }}
           }});
+          if (isGetterOnly) {{
+            Object.defineProperty(exp, name, {{
+              configurable: true,
+              enumerable: desc.enumerable !== false,
+              get: function () {{ return proxied; }}
+            }});
+          }} else {{
+            exp[name] = proxied;
+          }}
           return;
         }} catch (e) {{ /* fall through */ }}
       }}

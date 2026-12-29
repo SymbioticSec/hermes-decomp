@@ -468,13 +468,22 @@ fn flush_pending_blocked_by(
                 return true;
             }
             if matches!(value, Expression::Value(_)) {
+                // A variable may be a captured closure slot modified by an
+                // intervening call or store, so don't sink it past writes_memory.
+                if matches!(
+                    value,
+                    Expression::Value(Value::Binding(Binding::Variable(_)))
+                ) {
+                    return writes_memory;
+                }
                 return false;
             }
-            // A value that runs code keeps its place among the other effects. A
-            // value that only reads memory (`a.b.c`) may cross a literal or a
+            // A value that runs code keeps its place among the other effects
+            // AND memory writes (a call can read a property written in between).
+            // A value that only reads memory (`a.b.c`) may cross a literal or a
             // plain copy, but not a call or a store, which could change it.
             if value.has_side_effects() {
-                effects
+                effects || writes_memory
             } else {
                 writes_memory
             }

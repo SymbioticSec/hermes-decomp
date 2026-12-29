@@ -328,9 +328,13 @@ pub(super) fn unwrap_async_wrappers(
         // Step 2: Follow the chain, if inner's body is just Return(Function{C}), use C
         let body_id = find_innermost_body(all_ir, inner_id);
 
-        // Step 3: Copy body's IR to the wrapper function
+        // Step 3: Copy body's IR to the wrapper function, converting any
+        // remaining `yield` expressions (from an unwrapped inner generator
+        // body `B -> C`) to `await` so the async function never emits raw
+        // `yield` (a strict-mode SyntaxError).
         if let Some(body_stmts) = all_ir.get(&body_id).cloned() {
-            all_ir.insert(wrapper_id, body_stmts);
+            let converted = crate::pipeline::ir_gen::convert_yields_to_awaits(body_stmts);
+            all_ir.insert(wrapper_id, converted);
         }
 
         // Step 4: Mark wrapper as async
@@ -403,25 +407,50 @@ fn detect_async_wrapper_pattern(stmts: &[Statement]) -> Option<u32> {
     }
 
     // Case 2: Two+ statements (before inlining)
-    // let/assign X = CALL(..., Function{B, is_generator: true})
-    // return X(...arguments) or return X.apply(this, arguments)
+    //   a) `let/assign X = CALL(..., Function{B, is_generator: true}); return X(...arguments)`
+    //   b) `const fn = function body() { ... }; return HermesBuiltin.spawnAsync(fn, this, arguments)`
+    //      (common on HBC v99 where the inner generator function is bound to a local).
     if stmts.len() >= 2 && stmts.len() <= 4 {
-        let (var_name, inner_id) = match &stmts[0] {
+        let mut local_funcs: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        for stmt in stmts {
+            match stmt {
+                Statement::Let {
+                    name,
+                    value: crate::ir::Expression::Function { id, .. },
+                    ..
+                }
+                | Statement::Assign {
+                    target: AssignTarget::Binding(crate::ir::Binding::Variable(name)),
+                    value: crate::ir::Expression::Function { id, .. },
+                } => {
+                    local_funcs.insert(name.clone(), id.0);
+                }
+                Statement::Return(Some(expr)) => {
+                    if let Some(id) = extract_spawn_async_body_with_locals(expr, &local_funcs) {
+                        return Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((var_name, inner_id)) = match &stmts[0] {
             Statement::Let { name, value, .. } => {
-                extract_generator_from_call(value).map(|id| (name.clone(), id))?
+                extract_generator_from_call(value).map(|id| (name.clone(), id))
             }
             Statement::Assign {
                 target: AssignTarget::Binding(crate::ir::Binding::Variable(name)),
                 value,
-            } => extract_generator_from_call(value).map(|id| (name.clone(), id))?,
-            _ => return None,
-        };
-
-        // Check remaining statements for the return with arguments forwarding
-        for stmt in &stmts[1..] {
-            if let Statement::Return(Some(expr)) = stmt {
-                if is_arguments_forward_call(expr, &var_name) {
-                    return Some(inner_id);
+            } => extract_generator_from_call(value).map(|id| (name.clone(), id)),
+            _ => None,
+        } {
+            // Check remaining statements for the return with arguments forwarding
+            for stmt in &stmts[1..] {
+                if let Statement::Return(Some(expr)) = stmt {
+                    if is_arguments_forward_call(expr, &var_name) {
+                        return Some(inner_id);
+                    }
                 }
             }
         }
@@ -440,7 +469,14 @@ fn detect_async_wrapper_pattern(stmts: &[Statement]) -> Option<u32> {
 // this case the wrapper stayed in the output and the reconstructed body was
 // rendered nested inside it instead of becoming the function itself.
 fn extract_spawn_async_body(expr: &crate::ir::Expression) -> Option<u32> {
-    use crate::ir::{Expression, Value};
+    extract_spawn_async_body_with_locals(expr, &std::collections::HashMap::new())
+}
+
+fn extract_spawn_async_body_with_locals(
+    expr: &crate::ir::Expression,
+    local_funcs: &std::collections::HashMap<String, u32>,
+) -> Option<u32> {
+    use crate::ir::{Binding, Expression, Value};
 
     let Expression::Call { callee, arguments } = expr else {
         return None;
@@ -457,6 +493,9 @@ fn extract_spawn_async_body(expr: &crate::ir::Expression) -> Option<u32> {
     }
     arguments.iter().find_map(|a| match a {
         Expression::Function { id, .. } => Some(id.0),
+        Expression::Value(Value::Binding(Binding::Variable(name))) => {
+            local_funcs.get(name).copied()
+        }
         _ => None,
     })
 }

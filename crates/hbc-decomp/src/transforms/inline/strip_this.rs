@@ -189,7 +189,31 @@ fn strip_this_in_expr(expr: &mut Expression) {
             // receiver. A real source `Object.create(proto)` compiles to a Call
             // with two arguments (receiver + proto), so only the single-arg form
             // is the synthetic one whose argument must be preserved.
-            if arguments.len() == 1 && is_object_method(callee, &["create"]) {
+            if arguments.len() == 1 && is_object_method(callee, &["create", "getPrototypeOf"]) {
+                return;
+            }
+            // `Reflect.construct(callee, [args], newTarget)` synthesized from
+            // `CallWithNewTarget` has 3 args with no ABI `this` receiver
+            // (a real user call has 4 args starting with `Reflect`).
+            if arguments.len() == 3
+                && matches!(arguments.get(1), Some(Expression::Array { .. }))
+                && matches!(
+                    callee.as_ref(),
+                    Expression::Member {
+                        object,
+                        property: PropertyKey::Ident(p),
+                        ..
+                    } if p == "construct"
+                        && matches!(
+                            object.as_ref(),
+                            Expression::Member {
+                                object: root,
+                                property: PropertyKey::Ident(o),
+                                ..
+                            } if o == "Reflect" && matches!(root.as_ref(), Expression::Value(Value::Global))
+                        )
+                )
+            {
                 return;
             }
             // The builtins behind `{...o}`, `{a, ...rest} = o` and
@@ -228,7 +252,14 @@ fn strip_this_in_expr(expr: &mut Expression) {
                     }
                 }
             } else {
-                // Variable callee or trivial this (undefined/global) -- always strip
+                // Variable/non-member callee: only strip a trivial receiver
+                // (undefined/global). A real receiver (`const push = arr.push;
+                // Call(push, arr, x)`) must stay bound via `.call(arr, x)`.
+                if !is_trivial_receiver(first) {
+                    let f = std::mem::replace(callee.as_mut(), Expression::Value(Value::Global));
+                    **callee = Expression::member(f, "call");
+                    return;
+                }
                 true
             };
             if should_strip {

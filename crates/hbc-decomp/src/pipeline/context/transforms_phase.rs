@@ -84,6 +84,20 @@ impl PipelineContext {
             if unwrapped > 0 {
                 log::debug!("[pipeline] async wrapper unwrap: {unwrapped} functions unwrapped");
             }
+            // Guarantee no function marked `async` (from W14, W15, or bytecode
+            // flags) retains a raw `yield` expression, which is a strict-mode
+            // SyntaxError inside `async function`.
+            let async_ids: Vec<u32> = all_ir
+                .keys()
+                .copied()
+                .filter(|&id| ctx.is_async(id))
+                .collect();
+            for id in async_ids {
+                if let Some(stmts) = all_ir.get_mut(&id) {
+                    let old = std::mem::take(stmts);
+                    *stmts = convert_yields_to_awaits(old);
+                }
+            }
         }
 
         // STAGE W16: Post-IPA transforms (reserved words, object/array folding, arguments simplification)

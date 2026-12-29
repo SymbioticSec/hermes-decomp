@@ -547,9 +547,15 @@ impl Codegen {
                         attrs.push(format!("{}={{{}}}", key, self.generate_expr(val)));
                     }
                 }
-                // A Fragment carries an empty tag → `<>...</>`.
+                // A Fragment carries an empty tag → `<>...</>`, EXCEPT when it
+                // carries attributes (e.g. `key={...}`), which JSX syntax only
+                // permits on an explicit `<Fragment key={...}>...</Fragment>`.
                 let (open, close) = if tag.is_empty() {
-                    (String::new(), String::new())
+                    if attrs.is_empty() {
+                        (String::new(), String::new())
+                    } else {
+                        ("Fragment".to_string(), "Fragment".to_string())
+                    }
                 } else {
                     (tag.clone(), tag.clone())
                 };
@@ -559,7 +565,7 @@ impl Codegen {
                     format!(" {}", attrs.join(" "))
                 };
                 if children.is_empty() {
-                    if tag.is_empty() {
+                    if open.is_empty() {
                         return "<></>".to_string();
                     }
                     format!("<{open}{attr_str} />")

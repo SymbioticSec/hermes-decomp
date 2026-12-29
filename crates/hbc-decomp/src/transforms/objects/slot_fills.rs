@@ -232,21 +232,75 @@ fn reassigns_deep(stmt: &Statement, obj: &ObjRef) -> bool {
     v.found
 }
 
+fn expr_object_properties(expr: &Expression) -> Option<&[ObjectProperty]> {
+    match expr {
+        Expression::Object { properties } => Some(properties),
+        // `NewObjectWithBufferAndParent` lowers to
+        // `Object.assign(Object.create(proto), { k0: null, ... })`.
+        Expression::Call { callee, arguments } if arguments.len() == 2 => {
+            let is_assign = matches!(
+                callee.as_ref(),
+                Expression::Member {
+                    property: crate::ir::PropertyKey::Ident(p),
+                    ..
+                } if p == "assign"
+            );
+            if is_assign {
+                if let Expression::Object { properties } = &arguments[1] {
+                    return Some(properties);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn expr_object_properties_mut(expr: &mut Expression) -> Option<&mut Vec<ObjectProperty>> {
+    match expr {
+        Expression::Object { properties } => Some(properties),
+        Expression::Call { callee, arguments } if arguments.len() == 2 => {
+            let is_assign = matches!(
+                callee.as_ref(),
+                Expression::Member {
+                    property: crate::ir::PropertyKey::Ident(p),
+                    ..
+                } if p == "assign"
+            );
+            if is_assign {
+                if let Expression::Object { properties } = &mut arguments[1] {
+                    return Some(properties);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn object_ident_keys(stmt: &Statement) -> Option<(ObjRef, Vec<String>)> {
     let (obj, props) = match stmt {
         Statement::Assign {
             target: AssignTarget::Binding(Binding::Register(r)),
-            value: Expression::Object { properties },
-        } if !properties.is_empty() => (ObjRef::Register(*r), properties),
+            value,
+        } => {
+            let properties = expr_object_properties(value)?;
+            if properties.is_empty() {
+                return None;
+            }
+            (ObjRef::Register(*r), properties)
+        }
         Statement::Assign {
             target: AssignTarget::Binding(Binding::Variable(name)),
-            value: Expression::Object { properties },
-        } if !properties.is_empty() => (ObjRef::Name(name.clone()), properties),
-        Statement::Let {
-            name,
-            value: Expression::Object { properties },
-            ..
-        } if !properties.is_empty() => (ObjRef::Name(name.clone()), properties),
+            value,
+        }
+        | Statement::Let { name, value, .. } => {
+            let properties = expr_object_properties(value)?;
+            if properties.is_empty() {
+                return None;
+            }
+            (ObjRef::Name(name.clone()), properties)
+        }
         _ => return None,
     };
     let mut keys = Vec::with_capacity(props.len());
@@ -301,28 +355,18 @@ fn object_literal_def(stmt: &Statement) -> Option<ObjRef> {
 
 fn object_properties(stmt: &Statement) -> Option<&[ObjectProperty]> {
     match stmt {
-        Statement::Assign {
-            value: Expression::Object { properties },
-            ..
+        Statement::Assign { value, .. } | Statement::Let { value, .. } => {
+            expr_object_properties(value)
         }
-        | Statement::Let {
-            value: Expression::Object { properties },
-            ..
-        } => Some(properties),
         _ => None,
     }
 }
 
 fn object_properties_mut(stmt: &mut Statement) -> Option<&mut Vec<ObjectProperty>> {
     match stmt {
-        Statement::Assign {
-            value: Expression::Object { properties },
-            ..
+        Statement::Assign { value, .. } | Statement::Let { value, .. } => {
+            expr_object_properties_mut(value)
         }
-        | Statement::Let {
-            value: Expression::Object { properties },
-            ..
-        } => Some(properties),
         _ => None,
     }
 }

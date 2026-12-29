@@ -64,8 +64,7 @@ impl HermesService {
                 return Err(McpError::invalid_params("provide id or old_value", None));
             }
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&target, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Patched string → {} ({} bytes)",
                 target.display(),
@@ -103,8 +102,7 @@ impl HermesService {
                 &PatchOptions::default(),
             )
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&target, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Injected {} stub into function {} → {}",
                 params.kind,
@@ -135,8 +133,7 @@ impl HermesService {
                 &PatchOptions::default(),
             )
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&target, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Assembled function {} → {} ({} bytes)",
                 params.function_id,
@@ -187,8 +184,7 @@ impl HermesService {
             )
         })?
         .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-        std::fs::write(&target, &out)
-            .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+        self.write_file_safely(&target, &out)?;
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Created minimal HBC v{} → {} ({} bytes)",
             params.version,
@@ -232,8 +228,7 @@ impl HermesService {
                 ("agent.js", &bundle.agent_js),
                 ("run.sh", &bundle.run_sh),
             ] {
-                std::fs::write(dir.join(name), body)
-                    .map_err(|e| McpError::internal_error(format!("write {name}: {e}"), None))?;
+                self.write_file_safely(&dir.join(name), body.as_bytes())?;
             }
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Wrote Frida hooks for module {} ({} exports: {}) → {}",

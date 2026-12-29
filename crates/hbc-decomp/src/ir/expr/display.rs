@@ -512,8 +512,6 @@ pub fn is_builtin_global(name: &str) -> bool {
             | "globalThis"
             | "process"
             | "Buffer"
-            | "module"
-            | "exports"
             | "require"
             | "WebSocket"
             | "XMLHttpRequest"

@@ -242,26 +242,29 @@ impl PipelineContext {
             .par_iter()
             .filter(|(func_id, _)| !self.registry.function_to_module.contains_key(func_id))
             .map(|(&func_id, stmts)| {
-                let params: Vec<String> =
+                let raw_params: Vec<String> =
                     if let Some(names) = self.global_analysis.param_names.get(&func_id) {
-                        // Two distinct names can collapse into one once
-                        // sanitised, so distinctness is checked after.
-                        crate::pipeline::make_params_distinct(
-                            crate::pipeline::params_from_names(file, func_id, names, stmts)
-                                .iter()
-                                .map(|p| crate::util::sanitize_identifier(p)),
-                        )
+                        crate::pipeline::params_from_names(file, func_id, names, stmts)
+                            .iter()
+                            .map(|p| crate::util::sanitize_identifier(p))
+                            .collect()
                     } else {
-                        crate::pipeline::make_params_distinct(
-                            get_function_params(file, func_id)
-                                .into_iter()
-                                .map(|p| crate::util::sanitize_identifier(&p)),
-                        )
+                        get_function_params(file, func_id)
+                            .into_iter()
+                            .map(|p| crate::util::sanitize_identifier(&p))
+                            .collect()
                     };
+                // Reserve local variables written in the body (excluding `argN`
+                // placeholders and direct copies of a parameter) so a parameter
+                // name never collides with a local like `self = this` or `arr = arr.pop()`.
+                let occupied = collect_occupied_local_names(stmts);
+                let params = make_params_distinct_avoiding(raw_params, &occupied);
 
                 let mut body_stmts = stmts.clone();
-                if let Some(param_names) = self.global_analysis.param_names.get(&func_id) {
-                    transforms::exports::rename_param_registers(&mut body_stmts, param_names);
+                if self.global_analysis.param_names.contains_key(&func_id) {
+                    let resolved_names: Vec<Option<String>> =
+                        params.iter().cloned().map(Some).collect();
+                    transforms::exports::rename_param_registers(&mut body_stmts, &resolved_names);
                 }
                 body_stmts = transforms::cleanup_noise(body_stmts);
                 // Drop dead stores of a reused slot (`nativePerformanceNowResult =
@@ -688,6 +691,89 @@ fn target_uses_this(target: &crate::ir::AssignTarget) -> bool {
         AssignTarget::Index { object, key } => expr_uses_this(object) || expr_uses_this(key),
         _ => false,
     }
+}
+
+fn is_arg_placeholder(name: &str) -> bool {
+    name.strip_prefix("arg")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_param_copy_expr(expr: &crate::ir::Expression) -> bool {
+    use crate::ir::{Binding, Expression, Value};
+    match expr {
+        Expression::Value(Value::Parameter(_)) => true,
+        Expression::Value(Value::Binding(Binding::Variable(n))) => is_arg_placeholder(n),
+        _ => false,
+    }
+}
+
+/// Collect local variable names written or declared in a function body,
+/// excluding `argN` placeholders and direct parameter copies. Parameter naming
+/// avoids these so an inferred parameter name (like `self` or `arr`) never
+/// collides with an independent local (`self = this`, `arr = arr.pop()`).
+fn collect_occupied_local_names(stmts: &[Statement]) -> HashSet<String> {
+    use crate::ir::{AssignTarget, Binding, Visitor};
+    struct Collector(HashSet<String>);
+    impl<'a> Visitor<'a> for Collector {
+        fn visit_statement(&mut self, s: &'a Statement) {
+            match s {
+                Statement::Let { name, value, .. } => {
+                    if !is_arg_placeholder(name) && !is_param_copy_expr(value) {
+                        self.0.insert(name.clone());
+                    }
+                }
+                Statement::Assign {
+                    target: AssignTarget::Binding(Binding::Variable(name)),
+                    value,
+                } => {
+                    if !is_arg_placeholder(name) && !is_param_copy_expr(value) {
+                        self.0.insert(name.clone());
+                    }
+                }
+                Statement::ForIn { variable, .. } | Statement::ForOf { variable, .. } => {
+                    if !is_arg_placeholder(variable) {
+                        self.0.insert(variable.clone());
+                    }
+                }
+                Statement::TryCatch {
+                    catch_param: Some(p),
+                    ..
+                } => {
+                    self.0.insert(p.clone());
+                }
+                _ => {}
+            }
+            self.walk_statement(s);
+        }
+    }
+    let mut c = Collector(HashSet::new());
+    for s in stmts {
+        c.visit_statement(s);
+    }
+    c.0
+}
+
+fn make_params_distinct_avoiding(params: Vec<String>, occupied: &HashSet<String>) -> Vec<String> {
+    let mut used: HashSet<String> = occupied.clone();
+    let mut out = Vec::with_capacity(params.len());
+    for raw in params {
+        if !used.contains(&raw) {
+            used.insert(raw.clone());
+            out.push(raw);
+            continue;
+        }
+        let mut n = 2u32;
+        loop {
+            let cand = format!("{raw}{n}");
+            if !used.contains(&cand) {
+                used.insert(cand.clone());
+                out.push(cand);
+                break;
+            }
+            n += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

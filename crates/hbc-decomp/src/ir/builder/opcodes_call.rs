@@ -102,7 +102,11 @@ pub fn handle_call(inst: &Instruction, frame_size: u32, version: u32) -> Option<
 pub fn handle_construct(inst: &Instruction, frame_size: u32, version: u32) -> Option<Statement> {
     let dst = get_reg(&inst.operands, 0)?;
     let callee = reg_expr(&inst.operands, 1)?;
-    let arg_count = inst.operands.get(2)?.value.as_u32()? as usize;
+    let is_with_new_target = inst.operands.len() > 3;
+    // `Construct` has `(dst, callee, argc)`; `CallWithNewTarget` has
+    // `(dst, callee, new_target, argc)`.
+    let argc_idx = if is_with_new_target { 3 } else { 2 };
+    let arg_count = inst.operands.get(argc_idx)?.value.as_u32()? as usize;
 
     // Argument registers are implied by the Hermes frame layout. arg[0] is the
     // construct's `this` (the freshly-created object), which is not a source-level
@@ -116,6 +120,27 @@ pub fn handle_construct(inst: &Instruction, frame_size: u32, version: u32) -> Op
     let mut arguments = resolve_implicit_args_from(arg_count, frame_size, this_from_top);
     if !arguments.is_empty() {
         arguments.remove(0);
+    }
+
+    if is_with_new_target {
+        if let Some(new_target) = reg_expr(&inst.operands, 2) {
+            return Some(Statement::Assign {
+                target: AssignTarget::Binding(Binding::Register(dst)),
+                value: Expression::call(
+                    Expression::member(
+                        Expression::member(Expression::Value(Value::Global), "Reflect"),
+                        "construct",
+                    ),
+                    vec![
+                        callee,
+                        Expression::Array {
+                            elements: arguments.into_iter().map(Some).collect(),
+                        },
+                        new_target,
+                    ],
+                ),
+            });
+        }
     }
 
     Some(Statement::Assign {
@@ -273,6 +298,8 @@ pub fn handle_call_builtin(inst: &Instruction, frame_size: u32, version: u32) ->
             | "silentSetPrototypeOf"
             | "copyDataProperties"
             | "exportAll"
+            | "throwTypeError"
+            | "throwReferenceError"
     );
     if strip_here && !arguments.is_empty() {
         arguments.remove(0);

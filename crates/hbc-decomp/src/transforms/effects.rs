@@ -290,7 +290,11 @@ impl Effects {
 
     fn held_back_by(&self, other: &Self) -> bool {
         let captured = |b: &Binding| matches!(b, Binding::ClosureVar { .. });
-        other.runs_code && (self.runs_code || self.reads_memory || self.writes.iter().any(captured))
+        other.runs_code
+            && (self.runs_code
+                || self.reads_memory
+                || self.writes.iter().any(captured)
+                || self.reads.iter().any(captured))
             || other
                 .writes
                 .iter()

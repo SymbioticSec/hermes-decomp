@@ -197,8 +197,9 @@ fn try_match_for_of(stmts: &[Statement]) -> Option<(usize, Vec<Statement>)> {
     {
         return None;
     }
-    // Rename the value register to a named loop variable.
-    let var_name = format!("item{val_reg}");
+    // Rename the value register to a clean loop variable without leaking internal
+    // SSA register numbers (`10000+`). Avoid colliding with any existing loop var.
+    let var_name = fresh_for_of_var(&loop_body, val_reg);
     let mut map = BTreeMap::new();
     map.insert(val_reg, var_name.clone());
     loop_body = rename_registers(loop_body, &map);
@@ -209,6 +210,45 @@ fn try_match_for_of(stmts: &[Statement]) -> Option<(usize, Vec<Statement>)> {
         body: detect_for_of_loops(loop_body),
     });
     Some((idx + 1, kept))
+}
+
+fn fresh_for_of_var(body: &[Statement], val_reg: u32) -> String {
+    use crate::ir::Visitor;
+    use std::collections::HashSet;
+    struct Used(HashSet<String>);
+    impl<'a> Visitor<'a> for Used {
+        fn visit_statement(&mut self, s: &'a Statement) {
+            match s {
+                Statement::Let { name, .. }
+                | Statement::ForOf { variable: name, .. }
+                | Statement::ForIn { variable: name, .. } => {
+                    self.0.insert(name.clone());
+                }
+                _ => {}
+            }
+            self.walk_statement(s);
+        }
+        fn visit_expression(&mut self, e: &'a Expression) {
+            if let Expression::Value(Value::Binding(Binding::Variable(n))) = e {
+                self.0.insert(n.clone());
+            }
+            self.walk_expression(e);
+        }
+    }
+    let mut used = Used(HashSet::new());
+    for s in body {
+        used.visit_statement(s);
+    }
+    if !used.0.contains("item") {
+        return "item".to_string();
+    }
+    for n in 2..=99 {
+        let cand = format!("item{n}");
+        if !used.0.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("item_{}", val_reg % 1000)
 }
 
 // Remove `alias.return()` (the lowered `IteratorClose` on an early exit) from a

@@ -113,7 +113,10 @@ async fn http_guard_middleware(
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
+            .and_then(|s| {
+                let (scheme, tok) = s.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+            })
             .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !ok {
             return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
