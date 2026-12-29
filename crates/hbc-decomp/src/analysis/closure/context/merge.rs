@@ -1,115 +1,44 @@
 // Merge ancestor slot maps, reanalyze whole-program, IPA/Metro name hooks.
 use super::super::info::{encode_level_slot, ClosureInfo, ClosureSlotValue};
-use super::helpers::{is_ephemeral_name, slot_value_is_stable};
 use super::walk::is_parameter_placeholder;
 use super::ClosureContext;
-use crate::ir::Statement;
+use crate::ir::{Statement, NESTED_ENV_LEVEL_BASE};
 use std::collections::{BTreeMap, HashSet};
 
 impl ClosureContext {
     pub fn get_closure_info_for(&self, function_id: u32) -> ClosureInfo {
-        let mut combined = ClosureInfo::new();
-
-        // Build a list of all ancestors (parent, grandparent, etc.)
-        // Use visited set to break cycles in parent_function map.
-        let mut ancestors = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(function_id);
-        let mut current = function_id;
-        while let Some(&parent) = self.parent_function.get(&current) {
-            if !visited.insert(parent) {
-                break;
-            }
-            ancestors.push(parent);
-            current = parent;
-        }
-
-        // The block environments this function built are addressed, inside
-        // it, by the builder level the synthetic scope remembers.
-        for (&(owner, level), &scope) in &self.block_scopes {
-            if owner != function_id {
-                continue;
-            }
-            if let Some(info) = self.function_closures.get(&scope) {
-                for (&slot, value) in &info.slots {
-                    combined
-                        .slots
-                        .entry(encode_level_slot(level, slot))
-                        .or_insert_with(|| value.clone());
-                }
-            }
-        }
-
         // IR contract (see ir/builder/env_state.rs):
-        //   ClosureVar.level 0 = this function's environment
-        //   ClosureVar.level 1 = direct parent, 2 = grandparent, …
-        // Ancestor depth d maps to IR level d+1. Keys never collide with local
-        // level-0 slots that share the same slot *index*.
-        for (depth, &ancestor) in ancestors.iter().enumerate() {
-            if let Some(ancestor_info) = self.function_closures.get(&ancestor) {
-                let ir_level = (depth as u32) + 1;
-                for (&slot, value) in &ancestor_info.slots {
-                    // A block scope of the ancestor is not one of its slots.
-                    if slot >> 24 != 0 {
-                        continue;
-                    }
-                    let key = encode_level_slot(ir_level, slot);
-                    // Closer ancestors win if a deeper one already filled the key
-                    // (should not happen, each level is unique).
-                    combined.slots.entry(key).or_insert_with(|| value.clone());
-                }
+        //   level 0 = this function's environment, keyed by the raw slot
+        //   level 1, 2, … = the environment it was created with, its parent, …
+        //   level ≥ NESTED_ENV_LEVEL_BASE = the block environments it handles
+        // Every level is a scope of its own, so equal slot numbers never mix.
+        let mut combined = self
+            .function_closures
+            .get(&function_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut levels: Vec<(u32, u32)> = self
+            .block_scopes
+            .range((function_id, 0)..=(function_id, u32::MAX))
+            .map(|(&(_, level), &scope)| (level, scope))
+            .collect();
+        let mut seen = HashSet::from([function_id]);
+        for level in 1..NESTED_ENV_LEVEL_BASE {
+            match self.slot_owner(function_id, level) {
+                Some(scope) if seen.insert(scope) => levels.push((level, scope)),
+                _ => break,
             }
         }
-
-        // Local env (IR level 0): raw slot keys == encode_level_slot(0, slot).
-        // Hermes GetEnvironment(0) in a nested function is often the *captured*
-        // parent environment (no local CreateEnvironment). Local analysis may
-        // then record only the temp `sum = c0+1; store sum`, renaming the slot
-        // to `sum`. Prefer a stable ancestor name for the same raw slot index.
-        // Known limit: a v98 constructor storing `this` into its own slot 0
-        // has that slot dropped as a temporary and the factory's slot 0
-        // (`require`) exposed in its place (`require = this` in 134
-        // constructors of the reference bundle). Keeping the local slot when
-        // the function owns an environment breaks relocated async bodies,
-        // whose level 0 is the wrapper's environment: the fix needs the
-        // builder's created-versus-borrowed knowledge in this context.
-        if let Some(local_info) = self.function_closures.get(&function_id) {
-            for (slot, value) in &local_info.slots {
-                let key = *slot; // level 0
-                let use_local = match value {
-                    ClosureSlotValue::Variable(v) if is_ephemeral_name(v) => {
-                        // Keep ancestor stable binding if present at any encoded level.
-                        !ancestors.iter().any(|anc| {
-                            self.function_closures.get(anc).is_some_and(|ai| {
-                                ai.slots.get(slot).is_some_and(slot_value_is_stable)
-                            })
-                        })
-                    }
-                    _ => true,
-                };
-                if use_local {
-                    combined.slots.insert(key, value.clone());
-                }
+        for (level, scope) in levels {
+            let Some(info) = self.function_closures.get(&scope) else {
+                continue;
+            };
+            for (&slot, value) in info.slots.iter().filter(|(&slot, _)| slot >> 24 == 0) {
+                combined
+                    .slots
+                    .insert(encode_level_slot(level, slot), value.clone());
             }
         }
-
-        // Also: if level-0 key is missing but ancestors have a stable slot, expose
-        // it at level 0 so Hermes-level-0 loads of the captured env resolve.
-        for (depth, &ancestor) in ancestors.iter().enumerate() {
-            if let Some(ancestor_info) = self.function_closures.get(&ancestor) {
-                for (&slot, value) in &ancestor_info.slots {
-                    if !slot_value_is_stable(value) || slot >> 24 != 0 {
-                        continue;
-                    }
-                    // Hermes: nested fn's env level 0 is often the same object as
-                    // the parent's CreateEnvironment (depth 0 ancestor).
-                    if depth == 0 {
-                        combined.slots.entry(slot).or_insert_with(|| value.clone());
-                    }
-                }
-            }
-        }
-
         combined
     }
 
@@ -119,21 +48,9 @@ impl ClosureContext {
         level: u32,
         slot: u32,
     ) -> Option<ClosureSlotValue> {
-        // Walk up the parent chain to the appropriate level.
-        // Break on cycles to avoid infinite loops.
-        let mut current = function_id;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(current);
-        for _ in 0..=level {
-            let parent = *self.parent_function.get(&current)?;
-            if !visited.insert(parent) {
-                return None;
-            }
-            current = parent;
-        }
-
+        let owner = self.slot_owner(function_id, level)?;
         self.function_closures
-            .get(&current)?
+            .get(&owner)?
             .slots
             .get(&slot)
             .cloned()
@@ -169,23 +86,10 @@ impl ClosureContext {
         self.function_names.get(&function_id).map(|s| s.as_str())
     }
 
-    /// Walk `level` hops up the parent chain from `from_fn`.
-    /// level 1 → direct parent, level 2 → grandparent, …
+    /// The scope `level` steps up the environment chain of `from_fn`: level 1 is
+    /// the environment it was created with, level 2 the one that hangs from, …
     pub fn ancestor_at(&self, from_fn: u32, level: u32) -> Option<u32> {
-        if level == 0 {
-            return Some(from_fn);
-        }
-        let mut current = from_fn;
-        let mut visited = HashSet::new();
-        visited.insert(current);
-        for _ in 0..level {
-            let parent = *self.parent_function.get(&current)?;
-            if !visited.insert(parent) {
-                return None;
-            }
-            current = parent;
-        }
-        Some(current)
+        self.slot_owner(from_fn, level)
     }
 
     /// Re-scan all function IR to refresh slot maps and parent edges.
@@ -195,12 +99,8 @@ impl ClosureContext {
     /// while merging parent edges. Applies deferred level≥1 stores onto the
     /// correct ancestor (nested body writing into a parent env).
     pub fn reanalyze_all(&mut self, all_ir: &BTreeMap<u32, Vec<Statement>>) {
+        // The environments come from the bytecode and stay as they are.
         self.function_closures.clear();
-        for scope in self.block_level.keys() {
-            self.parent_function.remove(scope);
-        }
-        self.block_scopes.clear();
-        self.block_level.clear();
         let mut deferred: Vec<(u32, u32, u32, ClosureSlotValue)> = Vec::new();
         let mut keys: Vec<u32> = all_ir.keys().copied().collect();
         keys.sort();

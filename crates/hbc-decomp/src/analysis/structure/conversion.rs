@@ -148,6 +148,10 @@ impl Structure {
                 stmts.extend(body.to_statements(_cfg));
                 stmts
             }
+            Structure::LabeledBlock(label, body) => vec![
+                Statement::Comment(format!("{label}:")),
+                Statement::Block(body.to_statements(_cfg)),
+            ],
         }
     }
 

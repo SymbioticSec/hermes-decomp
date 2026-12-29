@@ -72,13 +72,42 @@ fn strip(stmts: Vec<Statement>, reads: &HashMap<String, u32>) -> Vec<Statement> 
 }
 
 fn is_dead_binding(name: &str, value: &Expression, reads: &HashMap<String, u32>) -> bool {
-    is_generic_temp(name)
-        && reads.get(name).copied().unwrap_or(0) == 0
-        && !value.has_side_effects()
-        // Only a trivial copy (`let tmp19 = tmp12`) is dropped. A data-carrying value
-        // (an object or array literal, a string) is kept even when unread, so no
-        // strings or structure are deleted from the output.
-        && is_trivial_value(value)
+    if reads.get(name).copied().unwrap_or(0) != 0 || value.has_side_effects() {
+        return false;
+    }
+    if is_generic_temp(name) && is_trivial_value(value) {
+        return true;
+    }
+    // Unused `this` aliases (`const self = this; const self2 = this;`).
+    if matches!(value, Expression::Value(Value::This)) && is_self_alias_name(name) {
+        return true;
+    }
+    // Unused pure global aliases (`const _Object = Object;`,
+    // `let _decodeURIComponent2 = decodeURIComponent;`).
+    is_redundant_global_alias(name, value)
+}
+
+fn is_self_alias_name(name: &str) -> bool {
+    name.strip_prefix("self")
+        .is_some_and(|rest| rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_redundant_global_alias(name: &str, value: &Expression) -> bool {
+    let global_prop = match value {
+        Expression::Member {
+            object,
+            property: crate::ir::PropertyKey::Ident(prop),
+            ..
+        } if matches!(object.as_ref(), Expression::Value(Value::Global)) => prop.as_str(),
+        _ => return false,
+    };
+    if !crate::ir::expr::display::is_builtin_global(global_prop) {
+        return false;
+    }
+    let stripped = name
+        .trim_start_matches('_')
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    stripped == global_prop
 }
 
 // A value that carries no data worth preserving: a copy of another binding or a

@@ -20,6 +20,9 @@ pub struct ClassAnalyzer<'a> {
     pub(super) classes: BTreeMap<String, ClassBuilder>,
     // Track which statements have been consumed into classes
     pub(super) consumed: HashSet<usize>,
+    // The synthetic `extends` markers. They are no source code, so they go away
+    // even when the class they belong to is not rebuilt.
+    markers: HashSet<usize>,
     // Statement indices consumed on behalf of each class (key = class map key).
     // The class is emitted at its earliest index, so multiple classes in one
     // function each surface at the right position (and exactly once).
@@ -43,6 +46,7 @@ impl<'a> ClassAnalyzer<'a> {
             closure_ctx,
             classes: BTreeMap::new(),
             consumed: HashSet::new(),
+            markers: HashSet::new(),
             class_indices: BTreeMap::new(),
             proto_aliases: BTreeMap::new(),
         }
@@ -75,6 +79,9 @@ impl<'a> ClassAnalyzer<'a> {
         // and a module with two bindings of one name does not parse. Fold the
         // register-keyed builder into the named one first.
         self.merge_same_named_builders();
+        self.leave_classes_with_replaced_prototype(&stmts);
+        self.leave_classes_without_constructor();
+        self.make_class_names_distinct(&stmts);
 
         // Pass 3: Generate output, replacing consumed statements with classes.
         // Each class is emitted at its earliest consumed index so that multiple
@@ -126,6 +133,114 @@ impl<'a> ClassAnalyzer<'a> {
         result
     }
 
+    // Analyze a nested statement list on its own. Statements are tracked by
+    // their index in the list, so sharing the state with the enclosing list
+    // consumed whatever happened to sit at the same index in a nested one and
+    // emitted the class again in its place.
+    pub(super) fn analyze_nested(&mut self, stmts: Vec<Statement>) -> Vec<Statement> {
+        let mut nested = ClassAnalyzer::new(self.file, self.format, self.options, self.closure_ctx);
+        nested.analyze(stmts)
+    }
+
+    // ES6 `class` declarations have a non-writable `.prototype`, so any
+    // constructor whose `.prototype` is directly replaced by a non-consumed
+    // assignment (e.g. `hooks.prototype = prototype;` in Moment) must stay a
+    // plain function rather than becoming `class`.
+    fn leave_classes_with_replaced_prototype(&mut self, stmts: &[Statement]) {
+        let mut replaced_protos: HashSet<String> = HashSet::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if self.consumed.contains(&idx) {
+                continue;
+            }
+            if let Statement::Assign {
+                target: AssignTarget::Member { object, property },
+                ..
+            } = stmt
+            {
+                if property == "prototype" {
+                    if let Some(name) = extract_name(object) {
+                        replaced_protos.insert(name);
+                    }
+                }
+            }
+        }
+        if replaced_protos.is_empty() {
+            return;
+        }
+        let classes = &self.classes;
+        let markers = &self.markers;
+        let consumed = &mut self.consumed;
+        self.class_indices.retain(|key, indices| {
+            let name = classes.get(key).map(|b| b.name.as_str());
+            let keep = !replaced_protos.contains(key)
+                && !name.is_some_and(|n| replaced_protos.contains(n));
+            if !keep {
+                for idx in indices.iter().filter(|idx| !markers.contains(*idx)) {
+                    consumed.remove(idx);
+                }
+            }
+            keep
+        });
+        self.classes
+            .retain(|key, b| !replaced_protos.contains(key) && !replaced_protos.contains(&b.name));
+    }
+
+    // `Foo.prototype.m = fn` in a function that did not create `Foo` patches a
+    // class defined elsewhere. Writing `class Foo { m() {} }` for it would bind a
+    // new, empty `Foo` over the real one, so those statements stay as they are.
+    fn leave_classes_without_constructor(&mut self) {
+        let classes = &self.classes;
+        let markers = &self.markers;
+        let consumed = &mut self.consumed;
+        self.class_indices.retain(|key, indices| {
+            let has_constructor = classes.get(key).is_some_and(|b| b.constructor.is_some());
+            if !has_constructor {
+                for idx in indices.iter().filter(|idx| !markers.contains(*idx)) {
+                    consumed.remove(idx);
+                }
+            }
+            has_constructor
+        });
+        self.classes.retain(|_, b| b.constructor.is_some());
+    }
+
+    // The display name of a class is the name of its constructor function, and a
+    // minifier gives the same one to several functions: two classes, or a class
+    // and a plain function (`function u() {}` next to `class u {}`), must not end
+    // up declaring one name twice. The references still name the register the
+    // class is in, so renaming the builder renames them as well.
+    fn make_class_names_distinct(&mut self, stmts: &[Statement]) {
+        let constructors: HashSet<u32> = self
+            .classes
+            .values()
+            .filter_map(|b| b.constructor.as_ref())
+            .filter_map(crate::ir::extract_function_id)
+            .collect();
+        let mut taken = names_of_bound_functions(stmts, &constructors);
+        // A class kept under its own name cannot be renamed, so it goes first.
+        let (by_register, by_name): (Vec<String>, Vec<String>) =
+            self.classes.keys().cloned().partition(|k| is_register(k));
+        for key in by_name {
+            if let Some(builder) = self.classes.get(&key) {
+                taken.insert(builder.name.clone());
+            }
+        }
+        for key in by_register {
+            let Some(builder) = self.classes.get_mut(&key) else {
+                continue;
+            };
+            if !emit::is_real_class_name(&builder.name) || taken.insert(builder.name.clone()) {
+                continue;
+            }
+            let base = builder.name.clone();
+            let mut n = 2;
+            while !taken.insert(format!("{base}{n}")) {
+                n += 1;
+            }
+            builder.name = format!("{base}{n}");
+        }
+    }
+
     fn merge_same_named_builders(&mut self) {
         let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (key, builder) in &self.classes {
@@ -147,6 +262,13 @@ impl<'a> ClassAnalyzer<'a> {
                 .cloned()
                 .unwrap_or_else(|| keys[0].clone());
             for key in keys.into_iter().filter(|k| *k != keep) {
+                // Two different constructors are two classes of the same name.
+                let constructor = |k: &str| self.classes.get(k)?.constructor.as_ref();
+                if let (Some(a), Some(b)) = (constructor(&keep), constructor(&key)) {
+                    if a != b {
+                        continue;
+                    }
+                }
                 let Some(other) = self.classes.remove(&key) else {
                     continue;
                 };
@@ -188,17 +310,16 @@ impl<'a> ClassAnalyzer<'a> {
         let mut candidates = HashSet::new();
 
         for stmt in stmts {
-            // Look for Foo.prototype usage
+            // Look for Foo.prototype.method = ... usage. Do NOT treat a direct
+            // `Foo.prototype = value` replacement alone as class evidence: ES5
+            // factories (like Moment's `hooks`) replace `.prototype`, which
+            // throws on an ES6 `class` because `class.prototype` is read-only.
             if let Statement::Assign {
-                target: AssignTarget::Member { object, property },
+                target: AssignTarget::Member { object, .. },
                 ..
             } = stmt
             {
-                if property == "prototype" {
-                    if let Some(name) = extract_name(object) {
-                        candidates.insert(name);
-                    }
-                } else if let Expression::Member {
+                if let Expression::Member {
                     object: inner,
                     property: PropertyKey::Ident(prop),
                     ..
@@ -490,6 +611,7 @@ impl<'a> ClassAnalyzer<'a> {
                 } else {
                     self.consumed.insert(idx);
                 }
+                self.markers.insert(idx);
             }
 
             // Pattern: Object.setPrototypeOf(Foo.prototype, Bar.prototype) - inheritance
@@ -546,6 +668,48 @@ impl<'a> ClassAnalyzer<'a> {
             _ => {}
         }
     }
+}
+
+fn is_register(key: &str) -> bool {
+    key.strip_prefix('r')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+// The names of the functions `stmts` binds to a register or a variable, which
+// is where they become function declarations, `except` left out.
+fn names_of_bound_functions(stmts: &[Statement], except: &HashSet<u32>) -> HashSet<String> {
+    use crate::ir::Visitor;
+    struct C<'e> {
+        except: &'e HashSet<u32>,
+        names: HashSet<String>,
+    }
+    impl<'a> Visitor<'a> for C<'_> {
+        fn visit_statement(&mut self, stmt: &'a Statement) {
+            if let Statement::Assign {
+                target: AssignTarget::Binding(_),
+                value:
+                    Expression::Function {
+                        id,
+                        name: Some(name),
+                        ..
+                    },
+            } = stmt
+            {
+                if !self.except.contains(&id.0) {
+                    self.names.insert(name.clone());
+                }
+            }
+            self.walk_statement(stmt);
+        }
+    }
+    let mut c = C {
+        except,
+        names: HashSet::new(),
+    };
+    for s in stmts {
+        c.visit_statement(s);
+    }
+    c.names
 }
 
 #[cfg(test)]
@@ -693,5 +857,110 @@ mod merge_tests {
         let kept = &analyzer.classes["Performance"];
         assert_eq!(kept.methods.len(), 1);
         assert_eq!(analyzer.class_indices["Performance"], vec![3, 9]);
+    }
+
+    fn analyzed(stmts: Vec<Statement>) -> Vec<Statement> {
+        let create = crate::write::CreateOptions {
+            version: 98,
+            ..Default::default()
+        };
+        let bytes = crate::write::create_minimal(&create).expect("minimal file");
+        let file = crate::BytecodeFile::parse_auto(&bytes).expect("parse");
+        let format = crate::BytecodeFormat::for_version(98).expect("format");
+        let options = crate::DecompileOptionsV2::default();
+        ClassAnalyzer::new(&file, &format, &options, None).analyze(stmts)
+    }
+
+    fn function(id: u32, name: &str) -> Expression {
+        Expression::Function {
+            id: crate::ir::FunctionId(id),
+            name: Some(name.into()),
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+        }
+    }
+
+    fn prototype(home: u32, class: u32) -> Statement {
+        Statement::assign_reg(
+            home,
+            Expression::member(Expression::register(class), "prototype"),
+        )
+    }
+
+    fn method(object: Expression, name: &str, id: u32) -> Statement {
+        Statement::Assign {
+            target: AssignTarget::Index {
+                object,
+                key: Expression::Value(Value::Constant(Constant::String(name.into()))),
+            },
+            value: function(id, name),
+        }
+    }
+
+    fn class_names(stmts: &[Statement]) -> Vec<&str> {
+        stmts
+            .iter()
+            .filter_map(|s| match s {
+                Statement::Class { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn classes_and_functions_of_one_name_are_told_apart() {
+        // r9 = function u(){}; r1 = function u(){}; r2 = r1.prototype;
+        // r3 = function u(){}; r4 = r3.prototype; return r3;
+        let out = analyzed(vec![
+            Statement::assign_reg(9, function(909, "u")),
+            Statement::assign_reg(1, function(901, "u")),
+            prototype(2, 1),
+            method(Expression::register(2), "a", 902),
+            Statement::assign_reg(3, function(903, "u")),
+            prototype(4, 3),
+            method(Expression::register(4), "b", 904),
+            Statement::Return(Some(Expression::register(3))),
+        ]);
+        assert_eq!(class_names(&out), ["u2", "u3"]);
+        assert_eq!(
+            out.last(),
+            Some(&Statement::Return(Some(Expression::Value(Value::Binding(
+                Binding::Variable("u3".into())
+            )))))
+        );
+    }
+
+    #[test]
+    fn a_class_does_not_replace_the_statements_of_a_branch() {
+        // r1 = function A(){}; r2 = r1.prototype; if (c) { r5 = 1; r6 = 2; }
+        let body: Vec<Statement> = (5..8)
+            .map(|r| Statement::assign_reg(r, Expression::constant(Constant::Integer(1))))
+            .collect();
+        let branch = Statement::If {
+            condition: Expression::register(0),
+            then_body: body,
+            else_body: vec![],
+        };
+        let out = analyzed(vec![
+            Statement::assign_reg(1, function(901, "A")),
+            prototype(2, 1),
+            method(Expression::register(2), "m", 902),
+            branch.clone(),
+        ]);
+        assert_eq!(class_names(&out), ["A"]);
+        assert_eq!(out.last(), Some(&branch));
+    }
+
+    #[test]
+    fn patching_a_class_made_elsewhere_does_not_declare_it() {
+        let stmts = vec![Statement::Assign {
+            target: AssignTarget::Member {
+                object: Expression::member(Expression::register(1), "prototype"),
+                property: "m".into(),
+            },
+            value: function(901, "m"),
+        }];
+        assert_eq!(analyzed(stmts.clone()), stmts);
     }
 }

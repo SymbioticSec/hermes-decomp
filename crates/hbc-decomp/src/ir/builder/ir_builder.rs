@@ -1,10 +1,10 @@
 use crate::file::ExceptionHandler;
-use crate::ir::{BlockId, Expression, Statement, Terminator, CFG};
+use crate::ir::{AssignTarget, Binding, BlockId, Expression, Statement, Terminator, Value, CFG};
 use crate::{BytecodeFile, BytecodeFormat, Instruction, Result};
 use std::collections::BTreeMap;
 
 use super::dispatch::dispatch_instruction;
-use super::env_state::EnvRegMap;
+use super::env_state::{EnvRegMap, NestedEnv};
 use super::jump_analysis::find_block_starts_with_handlers;
 use super::opcodes_flow::FlowResult;
 
@@ -19,13 +19,14 @@ pub struct IRBuilder<'a> {
     file: &'a BytecodeFile,
     format: &'a BytecodeFormat,
     options: IRBuilderOptions,
-    // Functions the last built function created with one of its block
-    // environments: (child id, builder level of that environment). A
-    // closure created with a block environment reads that block at level 1,
-    // so the closure context must make the block scope its parent, not the
-    // function: with the function as parent, `addEventPoolingTo` resolved the
-    // factory's block slot 40 (`releasePooledEvent`) as an unnamed slot.
-    pub created_in_block: Vec<(u32, u32)>,
+    // The closures the last built function creates: (child id, level of the
+    // environment it is created with). That environment is what the child reads
+    // at level 1, and it need not be the function's own: with the function
+    // taken for the parent, `addEventPoolingTo` resolved the factory's block
+    // slot 40 (`releasePooledEvent`) as an unnamed slot.
+    pub created_closures: Vec<(u32, u32)>,
+    // The environments past its own that function handles.
+    pub nested_envs: Vec<NestedEnv>,
 }
 
 impl<'a> IRBuilder<'a> {
@@ -38,12 +39,14 @@ impl<'a> IRBuilder<'a> {
             file,
             format,
             options,
-            created_in_block: Vec::new(),
+            created_closures: Vec::new(),
+            nested_envs: Vec::new(),
         }
     }
 
     pub fn build_function(&mut self, function_id: u32) -> Result<CFG> {
-        self.created_in_block.clear();
+        self.created_closures.clear();
+        self.nested_envs.clear();
         let instructions = self
             .file
             .decode_function_instructions(self.format, function_id)?;
@@ -136,6 +139,15 @@ impl<'a> IRBuilder<'a> {
             if is_iterator_cleanup_handler(instructions, self.format, handler.target) {
                 continue;
             }
+            // tooling-eval local patch: some HBC v99 functions yield start > end,
+            // which panics BTreeMap::range. Skip and log instead of aborting.
+            if handler.start > handler.end {
+                eprintln!(
+                    "tooling-eval: skipping exception handler start={} end={} target={}",
+                    handler.start, handler.end, handler.target
+                );
+                continue;
+            }
             if let (Some(&try_start), Some(&catch_block)) = (
                 offset_to_block.get(&handler.start),
                 offset_to_block.get(&handler.target),
@@ -159,20 +171,6 @@ impl<'a> IRBuilder<'a> {
         let mut current_stmts: Vec<Statement> = Vec::new();
         // Flow-insensitive last-write map: env register → nesting level.
         let mut env_map = EnvRegMap::new();
-        // Whether the function creates the environment it runs in. An additional
-        // environment built later (CreateTopLevelEnvironment) does not count: the
-        // function still runs in the enclosing one.
-        let owns_current_env = instructions.iter().any(|inst| {
-            let name = self
-                .format
-                .definitions
-                .get(inst.opcode as usize)
-                .map(|d| d.name.as_str())
-                .unwrap_or("");
-            name == "CreateFunctionEnvironment"
-                || (name == "CreateEnvironment" && inst.operands.len() < 3)
-        });
-        env_map.set_borrows_current_env(!owns_current_env);
 
         for inst in instructions {
             if let Some(&block_id) = offset_to_block.get(&inst.offset) {
@@ -206,9 +204,18 @@ impl<'a> IRBuilder<'a> {
                 &mut env_map,
             );
             if let Some((child, env_reg)) = created_function_and_env(self.format, inst) {
-                let level = env_map.level_of(env_reg);
-                if level >= super::env_state::NESTED_ENV_LEVEL_BASE {
-                    self.created_in_block.push((child, level));
+                let level = env_map.env_level_of(env_reg);
+                self.created_closures.push((child, level));
+            }
+            // Environment opcodes come back as `Noop`, and a value read from a
+            // slot may still be an environment.
+            if let FlowResult::Statement(Statement::Assign {
+                target: AssignTarget::Binding(Binding::Register(reg)),
+                value,
+            }) = &result
+            {
+                if !matches!(value, Expression::Value(Value::Binding(_))) {
+                    env_map.overwrite(*reg);
                 }
             }
 
@@ -321,6 +328,7 @@ impl<'a> IRBuilder<'a> {
             }
         }
 
+        self.nested_envs = env_map.nested_envs().cloned().collect();
         Ok(cfg)
     }
 

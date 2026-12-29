@@ -1,7 +1,8 @@
 // IR generation: transform bytecode into IR statements.
 // Contains generate_ir() and build_closure_context_from_file().
 
-use crate::analysis::{rename_registers, resolve_closures, ClosureContext, StructureAnalysis};
+use crate::analysis::closure::context::FunctionEnvironments;
+use crate::analysis::{rename_registers, ClosureContext, StructureAnalysis};
 use crate::error::Result;
 use crate::file::BytecodeFile;
 use crate::ir::{BinaryOp, Expression, IRBuilder, IRBuilderOptions, Statement, Terminator};
@@ -148,6 +149,10 @@ pub fn generate_ir(
         let statements = transforms::data_flow::propagate_concatenation(statements);
         // STAGE F10: Pattern Detection (string concat, nullish, optional chaining, short-circuit)
         let statements = detect_patterns(statements);
+        // Iterator steps no pattern matcher consumed (destructuring with defaults/rest,
+        // nested destructuring in loops, ...) become plain JS that honours
+        // IteratorNext's contract (`iter = undefined` when done, value not record).
+        let statements = transforms::lower_iterator_protocol(statements);
 
         // STAGE F11: Class Pattern Detection (ES6 class reconstruction)
         let statements = detect_class_patterns(statements, file, format, options, closure_ctx);
@@ -257,10 +262,7 @@ pub fn generate_ir(
     // STAGE F26: Closure Resolution (if context provided)
     if perform_resolve {
         if let Some(ctx) = closure_ctx {
-            let closure_info = ctx.get_closure_info_for(function_id);
-            if !closure_info.slots.is_empty() {
-                statements = resolve_closures(statements, &closure_info);
-            }
+            statements = crate::transforms::name_closure_vars_of(function_id, statements, ctx);
         }
     }
 
@@ -283,8 +285,8 @@ pub fn build_closure_context_from_file(
 
     // Parallel: compute per-function data (name + analyzed statements).
     // rayon preserves input order in the output Vec.
-    type FunctionIr = (u32, Option<String>, Vec<Statement>, Vec<(u32, u32)>);
-    let results: Vec<Option<FunctionIr>> = (0..file.function_headers.len())
+    type FunctionIr = (u32, Option<String>, Vec<Statement>);
+    let results: Vec<Option<(FunctionIr, FunctionEnvironments)>> = (0..file.function_headers.len())
         .into_par_iter()
         .map(|i| {
             let function_id = i as u32;
@@ -299,7 +301,11 @@ pub fn build_closure_context_from_file(
             let Ok(mut cfg) = builder.build_function(function_id) else {
                 return None;
             };
-            let created_in_block = std::mem::take(&mut builder.created_in_block);
+            let environments = FunctionEnvironments {
+                function: function_id,
+                closures: std::mem::take(&mut builder.created_closures),
+                nested: std::mem::take(&mut builder.nested_envs),
+            };
             propagate(&mut cfg, &PropagationConfig::default());
 
             let analysis = StructureAnalysis::analyze(&cfg);
@@ -321,20 +327,18 @@ pub fn build_closure_context_from_file(
                 statements
             };
 
-            Some((function_id, func_name, statements, created_in_block))
+            Some(((function_id, func_name, statements), environments))
         })
         .collect();
 
     // Sequential: build ClosureContext from computed results (order is preserved).
-    // Creation scopes first, so every parent link the walk records sees them.
+    // Environments first, so every parent link and slot the walk records is
+    // placed in the right scope.
+    let (functions, environments): (Vec<FunctionIr>, Vec<FunctionEnvironments>) =
+        results.into_iter().flatten().unzip();
     let mut ctx = ClosureContext::new();
-    for item in results.iter().flatten() {
-        for &(child, level) in &item.3 {
-            ctx.set_creation_scope(child, item.0, level);
-        }
-    }
-    for item in results.into_iter().flatten() {
-        let (function_id, func_name, statements, _) = item;
+    ctx.register_environments(&environments);
+    for (function_id, func_name, statements) in functions {
         if let Some(name) = func_name {
             ctx.add_function_name(function_id, name);
         }

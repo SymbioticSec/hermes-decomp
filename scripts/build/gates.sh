@@ -72,9 +72,8 @@ else
         continue
       fi
       out="$(mktemp -t gates_syntax)"
-      rm -f "$ROOT/$bundle.hdcache"
       # shellcheck disable=SC2086
-      "$DECOMP" decompile "$ROOT/$bundle" $flags -o "$out" >/dev/null 2>&1
+      "$DECOMP" decompile --no-cache "$ROOT/$bundle" $flags -o "$out" >/dev/null 2>&1
       node --experimental-vm-modules "$ROOT/scripts/build/syntax_check.mjs" \
         "$out" --max "$ceiling"
       report "parse $bundle (ceiling $ceiling)" $?

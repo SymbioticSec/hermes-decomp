@@ -1,6 +1,7 @@
 use crate::ir::{
     AssignTarget, BinaryOp, Binding, Constant, Expression, MutVisitor, Statement, Value,
 };
+use crate::transforms::effects::Effects;
 use std::collections::BTreeMap;
 
 // Propagates string concatenations across multiple assignments to reconstruct
@@ -20,19 +21,89 @@ use std::collections::BTreeMap;
 // ```
 pub fn propagate_concatenation(mut stmts: Vec<Statement>) -> Vec<Statement> {
     let mut visitor = ConcatPropagator::new();
+    visitor.use_counts = count_register_uses(&stmts);
     visitor.visit_statement_list(&mut stmts);
     stmts
 }
 
+// The registers known to hold a string.
+#[derive(Clone, Default)]
+struct Strings {
+    // Plain text, as a template without expressions.
+    texts: BTreeMap<u32, Expression>,
+    // Templates with expressions in them, and what evaluating those does.
+    templates: BTreeMap<u32, (Expression, Effects)>,
+}
+
+impl Strings {
+    fn text(&self, r: u32) -> Option<&Expression> {
+        self.texts.get(&r)
+    }
+
+    fn template(&self, r: u32) -> Option<&Expression> {
+        self.templates.get(&r).map(|(tmpl, _)| tmpl)
+    }
+
+    // Forgets the strings `effects` makes out of date: the ones in a register it
+    // writes, and the ones with a part it may change.
+    fn forget(&mut self, effects: &Effects) {
+        for binding in &effects.writes {
+            if let Binding::Register(r) = binding {
+                self.texts.remove(r);
+                self.templates.remove(r);
+            }
+        }
+        self.templates
+            .retain(|_, (_, parts)| !parts.conflicts_with(effects));
+    }
+
+    // Records what `r` holds, once `forget` has seen the assignment. A value
+    // that runs code stays where it is: reading `r` must not run it again. One
+    // that reads `r` itself (`r = `${r}!``) is about the previous value.
+    fn track(&mut self, r: u32, tmpl: Expression) {
+        if matches!(&tmpl, Expression::TemplateLiteral { expressions, .. } if expressions.is_empty())
+        {
+            self.texts.insert(r, tmpl);
+            return;
+        }
+        let parts = Effects::of_expr(&tmpl);
+        if !parts.runs_code && !parts.reads.contains(&Binding::Register(r)) {
+            self.templates.insert(r, (tmpl, parts));
+        }
+    }
+}
+
 struct ConcatPropagator {
-    // Maps a register to its current known TemplateLiteral state
-    tracked_strings: BTreeMap<u32, Expression>,
+    strings: Strings,
+    // Reads of each register over the whole body. A template with embedded
+    // expressions is written into a use only when that is the register's single
+    // read; copying it into several uses evaluates its parts once per copy
+    // (`{ [prefix + "A"]: f }` came out with the key built three times).
+    use_counts: BTreeMap<u32, usize>,
+}
+
+fn count_register_uses(stmts: &[Statement]) -> BTreeMap<u32, usize> {
+    struct C(BTreeMap<u32, usize>);
+    impl<'a> crate::ir::Visitor<'a> for C {
+        fn visit_expression(&mut self, expr: &'a Expression) {
+            if let Expression::Value(Value::Binding(Binding::Register(r))) = expr {
+                *self.0.entry(*r).or_insert(0) += 1;
+            }
+            self.walk_expression(expr);
+        }
+    }
+    let mut c = C(BTreeMap::new());
+    for s in stmts {
+        crate::ir::Visitor::visit_statement(&mut c, s);
+    }
+    c.0
 }
 
 impl ConcatPropagator {
     fn new() -> Self {
         Self {
-            tracked_strings: BTreeMap::new(),
+            strings: Strings::default(),
+            use_counts: BTreeMap::new(),
         }
     }
 
@@ -60,6 +131,18 @@ impl ConcatPropagator {
                     } else {
                         new_quasis.push(s.clone());
                     }
+                }
+                Expression::TemplateLiteral {
+                    quasis: added,
+                    expressions,
+                } if !added.is_empty() => {
+                    // Two templates in a row read as one
+                    match new_quasis.last_mut() {
+                        Some(last) => last.push_str(&added[0]),
+                        None => new_quasis.push(added[0].clone()),
+                    }
+                    new_quasis.extend(added[1..].iter().cloned());
+                    new_exprs.extend(expressions.iter().cloned());
                 }
                 _ => {
                     // Add as a new expression
@@ -125,73 +208,117 @@ impl MutVisitor for ConcatPropagator {
                 self.walk_expression(value);
 
                 // Now analyze if this assignment creates or extends a tracked string
-                match &*value {
+                let tracked = match &*value {
+                    // Starts a string chain
                     Expression::Value(Value::Constant(Constant::String(s))) => {
-                        // Starts a string chain
-                        self.tracked_strings
-                            .insert(*r, Self::build_template_literal(s));
+                        Some(Self::build_template_literal(s))
                     }
+                    // Either side being a string makes this a concatenation
                     Expression::Binary {
                         op: BinaryOp::Add,
                         left,
                         right,
-                    } => {
-                        // Check if either side guarantees this is a string concatenation
-                        if Self::is_string_or_template(left) || Self::is_string_or_template(right) {
-                            let base = Self::expr_to_template_base(left);
-                            if let Some(new_tmpl) = Self::append_to_template(&base, right) {
-                                self.tracked_strings.insert(*r, new_tmpl.clone());
-                                *value = new_tmpl; // Update AST inline
-                            } else {
-                                self.tracked_strings.remove(r);
-                            }
-                        } else {
-                            self.tracked_strings.remove(r);
+                    } if Self::is_string_or_template(left)
+                        || Self::is_string_or_template(right) =>
+                    {
+                        let base = Self::expr_to_template_base(left);
+                        let new_tmpl = Self::append_to_template(&base, right);
+                        if let Some(tmpl) = &new_tmpl {
+                            *value = tmpl.clone(); // Update AST inline
                         }
+                        new_tmpl
                     }
-                    Expression::TemplateLiteral { .. } => {
-                        // Re-assignment of a tracked template literal
-                        self.tracked_strings.insert(*r, value.clone());
-                    }
-                    _ => {
-                        // Destroy tracking for this register
-                        self.tracked_strings.remove(r);
-                    }
+                    // Re-assignment of a tracked template literal
+                    Expression::TemplateLiteral { .. } => Some(value.clone()),
+                    _ => None,
+                };
+                let r = *r;
+                self.strings.forget(&Effects::of_stmt(stmt));
+                if let Some(tmpl) = tracked {
+                    self.strings.track(r, tmpl);
                 }
             }
-            Statement::Assign { target, value } => {
-                self.visit_assign_target(target);
-                self.walk_expression(value);
+            // A string assigned in a branch does not hold after the merge, nor in
+            // the other branch (`x = x ?? "anon"` became "anon"). Each branch
+            // starts from what held before it, and nothing is assumed after.
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.visit_expression(condition);
+                self.strings.forget(&Effects::of_expr(condition));
+                let before = self.strings.clone();
+                self.visit_statement_list(then_body);
+                self.strings = before;
+                self.visit_statement_list(else_body);
+                self.strings = Strings::default();
             }
-            // Control-flow barriers: a string assigned inside a branch/loop must
-            // NOT be assumed to hold after the merge (it is conditional). Recurse
-            // to propagate within the branch, then drop all tracking so nothing
-            // leaks past the join (this fixed `x = x ?? "anon"` becoming "anon").
-            Statement::If { .. }
-            | Statement::While { .. }
+            // A turn of a loop starts from what the last one left, a `case` may be
+            // fallen into from the one above, and a `catch` starts anywhere in its
+            // `try`. Only what the whole statement leaves alone holds inside.
+            Statement::While { .. }
             | Statement::DoWhile { .. }
             | Statement::For { .. }
             | Statement::ForIn { .. }
             | Statement::ForOf { .. }
             | Statement::Switch { .. }
             | Statement::TryCatch { .. } => {
-                self.walk_statement(stmt);
-                self.tracked_strings.clear();
+                self.strings.forget(&Effects::of_stmt(stmt));
+                let before = std::mem::take(&mut self.strings);
+                let mut arms = ArmVisitor {
+                    propagator: self,
+                    before,
+                };
+                arms.walk_statement(stmt);
+                self.strings = Strings::default();
             }
-            _ => self.walk_statement(stmt),
+            _ => {
+                self.walk_statement(stmt);
+                self.strings.forget(&Effects::of_stmt(stmt));
+            }
         }
     }
 
     fn visit_expression(&mut self, expr: &mut Expression) {
         // Replace uses of the tracked string
         if let Some(r) = Self::get_register(expr) {
-            if let Some(tmpl) = self.tracked_strings.get(&r) {
+            let single_read = self.use_counts.get(&r).copied().unwrap_or(0) <= 1;
+            let known = self
+                .strings
+                .text(r)
+                .or_else(|| self.strings.template(r).filter(|_| single_read));
+            if let Some(tmpl) = known {
                 *expr = tmpl.clone();
                 return;
             }
         }
 
         self.walk_expression(expr);
+    }
+}
+
+// Visits the parts of a loop, a `switch` or a `try`, each from the strings that
+// hold all through the statement.
+struct ArmVisitor<'p> {
+    propagator: &'p mut ConcatPropagator,
+    before: Strings,
+}
+
+impl MutVisitor for ArmVisitor<'_> {
+    fn visit_statement_list(&mut self, stmts: &mut Vec<Statement>) {
+        self.propagator.strings = self.before.clone();
+        self.propagator.visit_statement_list(stmts);
+    }
+
+    fn visit_statement(&mut self, stmt: &mut Statement) {
+        self.propagator.strings = self.before.clone();
+        self.propagator.visit_statement(stmt);
+    }
+
+    fn visit_expression(&mut self, expr: &mut Expression) {
+        self.propagator.strings = self.before.clone();
+        self.propagator.visit_expression(expr);
     }
 }
 
@@ -249,5 +376,112 @@ mod tests {
         } else {
             panic!("Expected template literal in return array");
         }
+    }
+
+    #[test]
+    fn a_template_with_parts_is_not_copied_into_several_uses() {
+        // r1 = "k"; r2 = r1 + x; f(r2); g(r2)
+        let x = Expression::Value(Value::Binding(Binding::Variable("x".to_string())));
+        let call = |name: &str, arg: Expression| {
+            Statement::Expr(Expression::Call {
+                callee: Box::new(Expression::Value(Value::Binding(Binding::Variable(
+                    name.to_string(),
+                )))),
+                arguments: vec![arg],
+            })
+        };
+        let stmts = vec![
+            Statement::assign_reg(1, Expression::constant(Constant::String("k".to_string()))),
+            Statement::assign_reg(
+                2,
+                Expression::binary(BinaryOp::Add, Expression::register(1), x),
+            ),
+            call("f", Expression::register(2)),
+            call("g", Expression::register(2)),
+        ];
+        let out = propagate_concatenation(stmts);
+        for s in &out[2..] {
+            let text = s.to_string();
+            assert!(
+                !text.contains('`'),
+                "register kept, not the template: {text}"
+            );
+        }
+    }
+
+    fn text(s: &str) -> Expression {
+        Expression::constant(Constant::String(s.to_string()))
+    }
+
+    fn append(target: u32, left: u32, right: Expression) -> Statement {
+        Statement::assign_reg(
+            target,
+            Expression::binary(BinaryOp::Add, Expression::register(left), right),
+        )
+    }
+
+    #[test]
+    fn an_accumulator_does_not_keep_its_first_value_in_a_loop() {
+        // s = ""; do { s = s + r3; } while (r3); return s;
+        let step = append(2, 2, Expression::register(3));
+        let stmts = vec![
+            Statement::assign_reg(2, text("")),
+            Statement::DoWhile {
+                body: vec![step],
+                condition: Expression::register(3),
+            },
+            Statement::Return(Some(Expression::register(2))),
+        ];
+        assert_eq!(propagate_concatenation(stmts.clone()), stmts);
+    }
+
+    #[test]
+    fn a_text_a_loop_leaves_alone_is_known_inside_it() {
+        // sep = "-"; while (r3) { r4 = r4 + sep; }
+        let stmts = vec![
+            Statement::assign_reg(1, text("-")),
+            Statement::While {
+                condition: Expression::register(3),
+                body: vec![append(4, 4, Expression::register(1))],
+            },
+        ];
+        let out = propagate_concatenation(stmts);
+        let Statement::While { body, .. } = &out[1] else {
+            panic!("expected the loop, got {out:?}");
+        };
+        let Statement::Assign {
+            value: Expression::TemplateLiteral { quasis, .. },
+            ..
+        } = &body[0]
+        else {
+            panic!("expected a template, got {body:?}");
+        };
+        assert_eq!(quasis, &["", "-"]);
+    }
+
+    #[test]
+    fn a_text_set_in_one_branch_is_unknown_in_the_other() {
+        let read = Statement::Expr(Expression::register(1));
+        let stmts = vec![Statement::If {
+            condition: Expression::register(3),
+            then_body: vec![Statement::assign_reg(1, text("a"))],
+            else_body: vec![read],
+        }];
+        assert_eq!(propagate_concatenation(stmts.clone()), stmts);
+    }
+
+    #[test]
+    fn a_template_is_forgotten_when_one_of_its_parts_changes() {
+        // r2 = "k" + r5; r5 = 1; return r2;
+        let stmts = vec![
+            Statement::assign_reg(
+                2,
+                Expression::binary(BinaryOp::Add, text("k"), Expression::register(5)),
+            ),
+            Statement::assign_reg(5, Expression::constant(Constant::Integer(1))),
+            Statement::Return(Some(Expression::register(2))),
+        ];
+        let out = propagate_concatenation(stmts);
+        assert_eq!(out[2], Statement::Return(Some(Expression::register(2))));
     }
 }

@@ -225,15 +225,11 @@ impl App {
         ));
 
         let primary_names_start = Instant::now();
-        let mut function_names = Vec::new();
-        for header in &file.function_headers {
-            let name = file
-                .string_at(header.function_name())
-                .map(|entry| entry.value.clone())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| format!("f{}", header.function_id()));
-            function_names.push(name);
-        }
+        let primary_map = crate::commands::bindiff_cmd::build_function_map(&file);
+        let mut ordered_primary: Vec<(u32, String)> =
+            primary_map.iter().map(|(k, &v)| (v, k.clone())).collect();
+        ordered_primary.sort_by_key(|(id, _)| *id);
+        let function_names: Vec<String> = ordered_primary.into_iter().map(|(_, n)| n).collect();
         debug_log(&format!(
             "[TUI] Indexed primary function names: {} in {:.2?}",
             function_names.len(),
@@ -248,15 +244,7 @@ impl App {
 
         let (file2, format2, path2, map2) = if let Some((f2, fmt2, p2)) = diff_target {
             let secondary_map_start = Instant::now();
-            let mut m = HashMap::new();
-            for header in &f2.function_headers {
-                let name = f2
-                    .string_at(header.function_name())
-                    .map(|entry| entry.value.clone())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| format!("f{}", header.function_id()));
-                m.insert(name, header.function_id());
-            }
+            let m = crate::commands::bindiff_cmd::build_function_map(&f2);
             debug_log(&format!(
                 "[TUI] Indexed secondary function names: {} in {:.2?}",
                 m.len(),
@@ -434,17 +422,7 @@ impl App {
     // calculate_diff_status method removed (moved to module)
 
     fn build_function_map_local(&self) -> HashMap<String, u32> {
-        let mut map = HashMap::new();
-        for (i, header) in self.file.function_headers.iter().enumerate() {
-            let name = self
-                .file
-                .string_at(header.function_name())
-                .map(|e| e.value.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| format!("f{i}"));
-            map.insert(name, i as u32);
-        }
-        map
+        crate::commands::bindiff_cmd::build_function_map(&self.file)
     }
 
     // strip_offsets removed (moved to module)

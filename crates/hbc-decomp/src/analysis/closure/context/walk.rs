@@ -83,7 +83,7 @@ impl ClosureContext {
                             // block, not the function, is its parent.
                             let scope = self.block_scope(current_fn, *level);
                             if let ClosureSlotValue::Function { id, .. } = &val {
-                                self.parent_function.insert(*id, scope);
+                                self.link_parent(*id, scope);
                             }
                             trace_store(scope, *slot, &val);
                             self.function_closures

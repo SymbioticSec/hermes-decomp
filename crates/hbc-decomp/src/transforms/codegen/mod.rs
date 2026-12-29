@@ -19,7 +19,6 @@ use std::sync::Arc;
 pub(super) fn is_effectively_empty(stmts: &[Statement]) -> bool {
     stmts.iter().all(|s| match s {
         Statement::Block(inner) => inner.is_empty() || is_effectively_empty(inner),
-        Statement::Continue(_) => true,
         _ => false,
     })
 }
@@ -183,7 +182,7 @@ pub(super) fn replace_whole_word(text: &str, old: &str, new_val: &str) -> String
 // What a function whose body could not be rendered prints as. It parses as
 // an empty body, keeps the function id, and stays searchable.
 // Whether a statement contains `break label` or `continue label`.
-fn stmt_jumps_to_label(stmt: &Statement, label: &str) -> bool {
+pub(super) fn stmt_jumps_to_label(stmt: &Statement, label: &str) -> bool {
     use crate::ir::Visitor;
     struct J<'a>(&'a str, bool);
     impl<'a, 'b> Visitor<'b> for J<'a> {
@@ -207,10 +206,13 @@ pub fn body_hole(id: u32) -> String {
     format!("{{ {BODY_HOLE}: F{id} */ }}")
 }
 
-// `label0:` as the structure recovery spells a loop label, and nothing else.
-pub(super) fn loop_label(text: &str) -> Option<&str> {
+// `label0:` as the structure recovery spells a loop label, or `block0:` in front
+// of a block that a `break` leaves early, and nothing else.
+pub(super) fn jump_label(text: &str) -> Option<&str> {
     let name = text.strip_suffix(':')?;
-    let digits = name.strip_prefix("label")?;
+    let digits = name
+        .strip_prefix("label")
+        .or_else(|| name.strip_prefix("block"))?;
     (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then_some(name)
 }
 
@@ -342,31 +344,33 @@ impl Codegen {
         // A loop label the structure recovery left as `labelN:` belongs to
         // the next loop of this list, which later passes may have separated
         // from it by hoisted declarations. A label with no loop after it is
-        // dropped: a label before a `const` is a syntax error.
-        let mut pending_label: Option<String> = None;
+        // dropped: a label before a `const` is a syntax error. A `blockN:`
+        // belongs to the next block the same way. Both can be waiting at once.
+        let mut pending: Vec<String> = Vec::new();
         for stmt in statements {
             if let Statement::Comment(text) = stmt {
-                if let Some(label) = loop_label(text) {
-                    pending_label = Some(label.to_string());
+                if let Some(label) = jump_label(text) {
+                    // A loop label nothing claimed gives way to the next one.
+                    pending.retain(|l| l.starts_with("block") != label.starts_with("block"));
+                    pending.push(label.to_string());
                     continue;
                 }
             }
-            if let Some(label) = pending_label.take() {
-                if matches!(
-                    stmt,
-                    Statement::While { .. }
-                        | Statement::DoWhile { .. }
-                        | Statement::For { .. }
-                        | Statement::ForIn { .. }
-                        | Statement::ForOf { .. }
-                ) {
-                    // A label no `break`/`continue` names is noise: 5 654 of
-                    // them for 14 labelled jumps on the reference bundle.
-                    if stmt_jumps_to_label(stmt, &label) {
-                        output.push_str(&format!("{}{label}:\n", self.current_indent()));
-                    }
-                } else {
-                    pending_label = Some(label);
+            let kind = match stmt {
+                Statement::While { .. }
+                | Statement::DoWhile { .. }
+                | Statement::For { .. }
+                | Statement::ForIn { .. }
+                | Statement::ForOf { .. } => Some("label"),
+                Statement::Block(_) => Some("block"),
+                _ => None,
+            };
+            if let Some(i) = kind.and_then(|k| pending.iter().position(|l| l.starts_with(k))) {
+                let label = pending.remove(i);
+                // A label no `break`/`continue` names is noise: 5 654 of
+                // them for 14 labelled jumps on the reference bundle.
+                if stmt_jumps_to_label(stmt, &label) {
+                    output.push_str(&format!("{}{label}:\n", self.current_indent()));
                 }
             }
             output.push_str(&self.generate_stmt(stmt));

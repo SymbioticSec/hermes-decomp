@@ -1,84 +1,72 @@
 // Opcode handlers for environment/closure operations.
 
-use super::env_state::EnvRegMap;
+use super::env_state::{EnvRegMap, NESTED_ENV_LEVEL_BASE};
 use super::opcodes_flow::FlowResult;
 use super::opcodes_load::{get_reg, reg_expr};
 use crate::ir::{Binding, Expression, Statement};
 
-// CreateEnvironment / CreateFunctionEnvironment / CreateTopLevelEnvironment /
-// CreateInnerEnvironment, result register holds the *current* function env
-// (nesting level 0).
+// No visible JS statement comes out of the environment opcodes themselves: they
+// only decide which level the loads and stores through a register get.
 pub fn handle_create_environment(
     name: &str,
     inst: &crate::Instruction,
     env_map: &mut EnvRegMap,
 ) -> Option<FlowResult> {
     let dst = get_reg(&inst.operands, 0)?;
-    if name == "CreateFunctionEnvironment" {
-        // First one is the environment the function runs in; any later one is a
-        // separate scope for a closure and must not share this function's slots.
-        env_map.claim_function_env(dst);
-        return Some(FlowResult::Noop);
+    match name {
+        // An environment without a parent.
+        "CreateTopLevelEnvironment" => {
+            env_map.claim_created_env(dst, None);
+        }
+        // `dst, parent, size`: a block scope, or this function's own environment
+        // in unoptimized code.
+        "CreateEnvironment" | "CreateInnerEnvironment" if inst.operands.len() >= 3 => {
+            let parent = get_reg(&inst.operands, 1)?;
+            env_map.claim_env_in(dst, parent);
+        }
+        "CreateFunctionEnvironment" => {
+            env_map.claim_function_env(dst);
+        }
+        // `CreateEnvironment dst`, which a function does once.
+        _ => env_map.set_level(dst, 0),
     }
-    // CreateTopLevelEnvironment / CreateInnerEnvironment / 3-operand
-    // CreateEnvironment build an ADDITIONAL environment, a separate scope. When
-    // it is captured a moment later by `StoreToEnvironment parent, K, thisEnv`
-    // the store gives it the identity of parent slot K, so its own slot
-    // accesses use the same level the capturing child computes. Until then it
-    // has a level of its own: at level 0 its slots collided with the running
-    // env's (`email = undefined` over the real login email, a class stored
-    // over the factory's `global`).
-    let creates_new_env = match name {
-        "CreateFunctionEnvironment" => false,
-        "CreateEnvironment" => inst.operands.len() >= 3,
-        "CreateTopLevelEnvironment" | "CreateInnerEnvironment" => true,
-        _ => false,
-    };
-    if creates_new_env {
-        env_map.claim_created_env(dst);
-    } else {
-        env_map.set_level(dst, 0);
-    }
-    // No visible JS statement, pure env setup.
     Some(FlowResult::Noop)
 }
 
-// GetEnvironment rDst, level  (classic: 2 operands)
-// GetEnvironment rDst, rEnv, level  (some modern tables: 3 operands)
-// GetParentEnvironment rDst, level, same idea (level relative to current).
+// GetEnvironment rDst, hops        (up to HBC 96)
+// GetParentEnvironment rDst, hops  (HBC ≥97)
+// GetEnvironment rDst, rEnv, hops  (HBC ≥97)
+// The two operand forms count from the environment the running closure was created
+// with: hop 0 is the environment of the enclosing function, level 1.
 pub fn handle_get_environment(
     name: &str,
     inst: &crate::Instruction,
     env_map: &mut EnvRegMap,
 ) -> Option<FlowResult> {
     let dst = get_reg(&inst.operands, 0)?;
-    // Level is the last integer operand (classic: op1; modern GetEnv: op2).
-    let operand_level = inst
-        .operands
-        .iter()
-        .rev()
-        .find_map(|op| op.value.as_u32())
-        .unwrap_or(0);
-    // `GetParentEnvironment` counts from the environment the function runs in, so
-    // it shifts when that environment is not the function's own. `GetEnvironment`
-    // takes its base environment as a register operand and is already absolute.
-    let level = if name == "GetParentEnvironment" {
-        env_map.parent_env_level(operand_level)
-    } else {
-        operand_level
-    };
-    env_map.set_level(dst, level);
+    let hops = inst.operands.last()?.value.as_u32().unwrap_or(0);
+    match name {
+        "GetEnvironment" if inst.operands.len() >= 3 => {
+            let base = get_reg(&inst.operands, 1)?;
+            env_map.climb(dst, base, hops);
+        }
+        "GetEnvironment" | "GetParentEnvironment" => {
+            env_map.set_level(dst, hops.saturating_add(1).min(NESTED_ENV_LEVEL_BASE - 1));
+        }
+        _ => env_map.set_level(dst, hops),
+    }
     Some(FlowResult::Noop)
 }
 
 // GetClosureEnvironment rDst, rClosure, env of a closure value.
-// Without resolving the closure object we cannot know the absolute level; leave
-// unknown (level_of defaults to 0). Still a no-op for IR statements.
+// Which environment that is depends on the closure, so its slots are kept apart
+// from every other. Still a no-op for IR statements.
 pub fn handle_get_closure_environment(
     inst: &crate::Instruction,
-    _env_map: &mut EnvRegMap,
+    env_map: &mut EnvRegMap,
 ) -> Option<FlowResult> {
-    let _dst = get_reg(&inst.operands, 0)?;
+    let dst = get_reg(&inst.operands, 0)?;
+    env_map.claim_unknown_env(dst);
     Some(FlowResult::Noop)
 }
 
@@ -113,15 +101,10 @@ pub fn handle_store_to_environment(
     let slot = inst.operands.get(1)?.value.as_u32()?;
     let level = env_map.env_level_of(env_reg);
 
-    // Capturing a freshly created environment into parent slot `slot`: give it the
-    // identity of that slot, so its own slot accesses use the level a load from
-    // the same slot produces (see env_level_of). Parent and capturing child then
-    // name the shared scope the same way, and its zero-inits stop colliding with
-    // the running env's slots.
+    // An environment stored into a slot is the one a load from that slot gives
+    // back, here or in another closure.
     if let Some(value_reg) = get_reg(&inst.operands, 2) {
-        if env_map.is_created_env(value_reg) {
-            env_map.set_source_slot(value_reg, level, slot);
-        }
+        env_map.keep_in_slot(value_reg, level, slot);
     }
 
     let value = reg_expr(&inst.operands, 2)?;

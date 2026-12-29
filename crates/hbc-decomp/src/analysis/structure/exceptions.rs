@@ -23,7 +23,7 @@ pub(super) fn recover_catch_body(
 
 // Extract catch parameter from the first statement of a catch block.
 // The Catch opcode generates: `reg = __exception` (later named as a Variable).
-fn extract_catch_param(stmts: &[Statement]) -> Option<String> {
+pub(super) fn extract_catch_param(stmts: &[Statement]) -> Option<String> {
     for stmt in stmts {
         match stmt {
             Statement::Assign { target, value } => {
@@ -49,7 +49,7 @@ fn is_exception_value(value: &crate::ir::Expression) -> bool {
     )
 }
 
-fn strip_exception_assign(structure: Structure) -> Structure {
+pub(super) fn strip_exception_assign(structure: Structure) -> Structure {
     match structure {
         Structure::Block(id, stmts) => {
             let filtered: Vec<_> = stmts
@@ -76,6 +76,18 @@ fn strip_exception_assign(structure: Structure) -> Structure {
             }
             Structure::Sequence(parts)
         }
+        Structure::LabeledBlock(label, body) => {
+            Structure::LabeledBlock(label, Box::new(strip_exception_assign(*body)))
+        }
+        Structure::TryCatch {
+            try_body,
+            catch_param,
+            catch_body,
+        } => Structure::TryCatch {
+            try_body: Box::new(strip_exception_assign(*try_body)),
+            catch_param,
+            catch_body,
+        },
         other => other,
     }
 }

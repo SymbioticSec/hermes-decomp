@@ -24,26 +24,36 @@ fn is_hermes_internal_concat(callee: &Expression) -> bool {
     false
 }
 
-// `Object.create`, `<...>.Object.create` or `Object.create`, regardless of how
-// the global `Object` is rendered (bare variable, member on globalThis, etc.).
-fn is_object_create(callee: &Expression) -> bool {
-    if let Expression::Member {
-        object, property, ..
-    } = callee
-    {
-        let is_create =
-            matches!(property, PropertyKey::Ident(p) | PropertyKey::String(p) if p == "create");
-        if is_create {
-            return match object.as_ref() {
-                Expression::Value(Value::Binding(crate::ir::Binding::Variable(v))) => v == "Object",
-                Expression::Member { property, .. } => {
-                    matches!(property, PropertyKey::Ident(p) | PropertyKey::String(p) if p == "Object")
-                }
-                _ => false,
-            };
-        }
+// `Object.<name>`, regardless of how the global `Object` is rendered (bare
+// variable, member on globalThis, etc.).
+fn is_object_method(callee: &Expression, names: &[&str]) -> bool {
+    matches!(
+        callee,
+        Expression::Member {
+            object,
+            property: PropertyKey::Ident(p) | PropertyKey::String(p),
+            ..
+        } if names.contains(&p.as_str()) && is_object_global(object)
+    )
+}
+
+fn is_object_global(expr: &Expression) -> bool {
+    match expr {
+        Expression::Value(Value::Binding(crate::ir::Binding::Variable(v))) => v == "Object",
+        Expression::Member {
+            property: PropertyKey::Ident(p) | PropertyKey::String(p),
+            ..
+        } => p == "Object",
+        _ => false,
     }
-    false
+}
+
+// What a call without a receiver passes in its place.
+fn is_trivial_receiver(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Value(Value::Constant(crate::ir::Constant::Undefined) | Value::Global)
+    )
 }
 
 fn mentions_hermes_internal(e: &Expression) -> bool {
@@ -179,7 +189,41 @@ fn strip_this_in_expr(expr: &mut Expression) {
             // receiver. A real source `Object.create(proto)` compiles to a Call
             // with two arguments (receiver + proto), so only the single-arg form
             // is the synthetic one whose argument must be preserved.
-            if arguments.len() == 1 && is_object_create(callee) {
+            if arguments.len() == 1 && is_object_method(callee, &["create", "getPrototypeOf"]) {
+                return;
+            }
+            // `Reflect.construct(callee, [args], newTarget)` synthesized from
+            // `CallWithNewTarget` has 3 args with no ABI `this` receiver
+            // (a real user call has 4 args starting with `Reflect`).
+            if arguments.len() == 3
+                && matches!(arguments.get(1), Some(Expression::Array { .. }))
+                && matches!(
+                    callee.as_ref(),
+                    Expression::Member {
+                        object,
+                        property: PropertyKey::Ident(p),
+                        ..
+                    } if p == "construct"
+                        && matches!(
+                            object.as_ref(),
+                            Expression::Member {
+                                object: root,
+                                property: PropertyKey::Ident(o),
+                                ..
+                            } if o == "Reflect" && matches!(root.as_ref(), Expression::Value(Value::Global))
+                        )
+                )
+            {
+                return;
+            }
+            // The builtins behind `{...o}`, `{a, ...rest} = o` and
+            // `{__proto__: p, n: 3}` are lowered to these two, without a
+            // receiver. In a real source call the receiver is `Object`;
+            // anything else in front is the object being filled.
+            if is_object_method(callee, &["assign", "setPrototypeOf"])
+                && !is_object_global(&arguments[0])
+                && !is_trivial_receiver(&arguments[0])
+            {
                 return;
             }
             // A reconstructed spread call (`f(...a)`) has a real first argument,
@@ -208,7 +252,14 @@ fn strip_this_in_expr(expr: &mut Expression) {
                     }
                 }
             } else {
-                // Variable callee or trivial this (undefined/global) -- always strip
+                // Variable/non-member callee: only strip a trivial receiver
+                // (undefined/global). A real receiver (`const push = arr.push;
+                // Call(push, arr, x)`) must stay bound via `.call(arr, x)`.
+                if !is_trivial_receiver(first) {
+                    let f = std::mem::replace(callee.as_mut(), Expression::Value(Value::Global));
+                    **callee = Expression::member(f, "call");
+                    return;
+                }
                 true
             };
             if should_strip {
@@ -259,5 +310,62 @@ fn strip_this_in_expr(expr: &mut Expression) {
         Expression::Yield { value, .. } => strip_this_in_expr(value),
         Expression::Await(inner) => strip_this_in_expr(inner),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Constant, ObjectProperty};
+
+    fn object_method(name: &str) -> Expression {
+        Expression::member(
+            Expression::member(Expression::Value(Value::Global), "Object"),
+            name,
+        )
+    }
+
+    fn stripped(callee: Expression, arguments: Vec<Expression>) -> Vec<Expression> {
+        let mut stmts = vec![Statement::Expr(Expression::call(callee, arguments))];
+        strip_hermes_this(&mut stmts);
+        match stmts.remove(0) {
+            Statement::Expr(Expression::Call { arguments, .. }) => arguments,
+            other => panic!("expected a call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_target_of_a_builtin_copy_is_not_a_receiver() {
+        // {__proto__: p, n: 3} -> Object.assign(Object.create(p), { n: 3 })
+        let create = Expression::call(object_method("create"), vec![Expression::register(0)]);
+        let rest = Expression::Object {
+            properties: vec![ObjectProperty {
+                key: PropertyKey::Ident("n".into()),
+                value: Expression::constant(Constant::Integer(3)),
+            }],
+        };
+        let arguments = vec![create, rest];
+        assert_eq!(
+            stripped(object_method("assign"), arguments.clone()),
+            arguments
+        );
+        let empty = Expression::Object { properties: vec![] };
+        let arguments = vec![empty, Expression::register(1)];
+        assert_eq!(
+            stripped(object_method("assign"), arguments.clone()),
+            arguments
+        );
+    }
+
+    #[test]
+    fn the_receiver_of_a_source_call_is_stripped() {
+        let object = Expression::member(Expression::Value(Value::Global), "Object");
+        assert_eq!(
+            stripped(
+                object_method("assign"),
+                vec![object, Expression::register(0), Expression::register(1)]
+            ),
+            vec![Expression::register(0), Expression::register(1)]
+        );
     }
 }

@@ -223,7 +223,8 @@ impl PipelineContext {
         );
 
         // STAGE W11: Definition-site closure naming
-        let def_renames = transforms::rename_closures_from_definitions(all_ir);
+        let def_renames =
+            transforms::rename_closures_from_definitions(all_ir, closure_ctx.as_mut());
         if def_renames > 0 {
             log::debug!("[pipeline] closure definition naming: {def_renames} variables renamed");
         }
@@ -244,23 +245,15 @@ impl PipelineContext {
             t.elapsed()
         );
 
-        // STAGE W13: Inherit ancestor slot names for baked `closure_{level}_{slot}`
-        // captures. resolve_closures froze these when the ancestor slot was still
-        // Unknown; by now the ancestor slots are named (module names, stable captures),
-        // so a descendant capture inside a `.then()`/`.catch()` callback inherits the
-        // real name instead of staying `closure_1_9` / `closure_1_5`.
+        // STAGE W13: Name the slots that were baked as `closure_{level}_{slot}` while
+        // their value was still Unknown. By now the context names them (module names,
+        // stable captures), so a capture inside a `.then()`/`.catch()` callback gets
+        // the real name instead of staying `closure_1_9` / `closure_1_5`.
         let t = std::time::Instant::now();
-        if let Some(ctx) = closure_ctx.as_ref() {
+        if let Some(ctx) = closure_ctx.as_mut() {
             let inherited = transforms::inherit_ancestor_closure_names(all_ir, ctx);
             log::debug!(
-                "[pipeline] ancestor closure inherit: {inherited} references renamed ({:.2?})",
-                t.elapsed()
-            );
-            // STAGE W13c: every capture takes the name its owner binds now.
-            let t = std::time::Instant::now();
-            let synced = transforms::sync_capture_names(all_ir, ctx);
-            log::debug!(
-                "[pipeline] capture sync: {synced} references renamed ({:.2?})",
+                "[pipeline] closure inherit: {inherited} references renamed ({:.2?})",
                 t.elapsed()
             );
         }
@@ -296,6 +289,9 @@ impl PipelineContext {
                 // reads `f(email)` and names the callee's parameter from it. Baking is
                 // idempotent (an already-renamed parameter is a Variable, not a
                 // Parameter, so a re-bake is a no-op).
+                if let Some(ctx) = closure_ctx.as_ref() {
+                    transforms::separate_param_names(all_ir, ctx, &mut global_analysis.param_names);
+                }
                 let pnames = global_analysis.param_names.clone();
                 for (fid, names) in &pnames {
                     if let Some(stmts) = all_ir.get_mut(fid) {
@@ -339,6 +335,17 @@ impl PipelineContext {
             if n > 0 {
                 log::debug!("[pipeline] stable module names: {n} modules hashed");
             }
+        }
+
+        // STAGE W16: every function calls a slot by one name, and no parameter hides
+        // it. Last, so that nothing renames one side without the other.
+        if let Some(ctx) = closure_ctx.as_mut() {
+            let unified = transforms::unify_slot_names(all_ir, ctx);
+            let separated =
+                transforms::separate_param_names(all_ir, ctx, &mut global_analysis.param_names);
+            log::debug!(
+                "[pipeline] slot names: {unified} references unified, {separated} parameters renamed"
+            );
         }
 
         global_analysis

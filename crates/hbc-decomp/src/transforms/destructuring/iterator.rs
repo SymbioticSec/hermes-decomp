@@ -44,13 +44,21 @@ pub fn detect_iterator_destructuring(stmts: Vec<Statement>) -> Vec<Statement> {
         if let Some((iter_reg, src, next_reg)) = begin {
             if let Some(close) = find_close(&stmts, i + 1, iter_reg) {
                 let used_after = registers_used_in(&stmts[close + 1..]);
-                let elements =
+                let collected =
                     collect_elements(&stmts[i + 1..=close], iter_reg, next_reg, &used_after);
+                let (elements, defaults, extra_holders, has_unmodeled) = (
+                    collected.elements,
+                    collected.defaults,
+                    collected.extra_holders,
+                    collected.has_unmodeled,
+                );
                 // Reconstruct only when every element is bound to a distinct
-                // register (holes excluded). Otherwise leave the iterator form.
+                // register (holes excluded) and no unmodeled mutations/guards
+                // would be silently lost. Otherwise leave the iterator form.
                 let bound: Vec<u32> = elements.iter().flatten().copied().collect();
                 let unique: HashSet<u32> = bound.iter().copied().collect();
-                let all_resolved = !elements.is_empty()
+                let all_resolved = !has_unmodeled
+                    && !elements.is_empty()
                     && unique.len() == bound.len()
                     && elements.iter().any(|e| e.is_some());
                 if all_resolved {
@@ -74,12 +82,26 @@ pub fn detect_iterator_destructuring(stmts: Vec<Statement>) -> Vec<Statement> {
                     }
                     let targets: Vec<Option<(AssignTarget, Option<Expression>)>> = elements
                         .into_iter()
-                        .map(|e| e.map(|r| (AssignTarget::Binding(Binding::Register(r)), None)))
+                        .enumerate()
+                        .map(|(idx, e)| {
+                            let def = defaults.get(&idx).cloned();
+                            e.map(|r| (AssignTarget::Binding(Binding::Register(r)), def))
+                        })
                         .collect();
                     result.push(Statement::Assign {
                         target: AssignTarget::DestructuringArray(targets),
                         value: src,
                     });
+                    // Other registers that still hold an element's value at the
+                    // end of the block and are read later (HBC 84 copies the
+                    // value through a temp into the binding's register) keep
+                    // their value as a copy of the bound one.
+                    for (dst, bound) in extra_holders {
+                        result.push(Statement::Assign {
+                            target: AssignTarget::Binding(Binding::Register(dst)),
+                            value: Expression::Value(Value::Binding(Binding::Register(bound))),
+                        });
+                    }
                     i = close + 1;
                     continue;
                 }
@@ -366,23 +388,65 @@ fn registers_used_in(stmts: &[Statement]) -> HashSet<u32> {
 // register, which destructuring element's value it currently holds. Each
 // `iter.next()` opens a new element; a register read after the block that holds
 // an element's value is that element's target. Returns one entry per element
-// (`Some(reg)` bound, `None` hole).
+// (`Some(reg)` bound, `None` hole), plus `(reg, bound)` for every other register
+// that also holds a bound element's value at the end and is read afterwards.
+struct CollectedElements {
+    elements: Vec<Option<u32>>,
+    defaults: HashMap<usize, Expression>,
+    extra_holders: Vec<(u32, u32)>,
+    has_unmodeled: bool,
+}
+
 fn collect_elements(
     stmts: &[Statement],
     iter_reg: u32,
     next_reg: Option<u32>,
     used_after: &HashSet<u32>,
-) -> Vec<Option<u32>> {
+) -> CollectedElements {
     let mut st = WalkState {
         iter_reg,
         next_reg,
         used_after,
         elements: Vec::new(),
+        defaults: HashMap::new(),
         reg_to_elem: HashMap::new(),
         result_to_elem: HashMap::new(),
+        has_unmodeled: false,
     };
     st.walk(stmts);
-    st.elements
+    let mut elements = st.elements;
+    let mut extra = Vec::new();
+    for (idx, slot) in elements.iter_mut().enumerate() {
+        // Registers holding this element's value when the block ends.
+        let mut holders: Vec<u32> = st
+            .reg_to_elem
+            .iter()
+            .filter(|(r, &e)| e == idx && used_after.contains(r))
+            .map(|(&r, _)| r)
+            .collect();
+        holders.sort_unstable();
+        // Keep the chosen binding if it still holds the value, else pick one.
+        let bound = match *slot {
+            Some(r) if holders.contains(&r) => r,
+            _ => match holders.first() {
+                Some(&r) => r,
+                None => continue,
+            },
+        };
+        *slot = Some(bound);
+        extra.extend(
+            holders
+                .into_iter()
+                .filter(|&r| r != bound)
+                .map(|r| (r, bound)),
+        );
+    }
+    CollectedElements {
+        elements,
+        defaults: st.defaults,
+        extra_holders: extra,
+        has_unmodeled: st.has_unmodeled,
+    }
 }
 
 struct WalkState<'a> {
@@ -391,10 +455,12 @@ struct WalkState<'a> {
     next_reg: Option<u32>,
     used_after: &'a HashSet<u32>,
     elements: Vec<Option<u32>>,
+    defaults: HashMap<usize, Expression>,
     // register holding an element's VALUE -> element index
     reg_to_elem: HashMap<u32, usize>,
     // (legacy) register holding a `.next()` RESULT object -> element index
     result_to_elem: HashMap<u32, usize>,
+    has_unmodeled: bool,
 }
 
 impl WalkState<'_> {
@@ -447,10 +513,35 @@ impl WalkState<'_> {
                     }
                 }
                 Statement::If {
+                    condition,
                     then_body,
                     else_body,
-                    ..
                 } => {
+                    // Recognise default-value guard: `if (elem === undefined) { dst = default; }`
+                    if let Some((elem_reg, dst_reg, def_expr)) =
+                        match_undefined_default_guard(condition, then_body, else_body)
+                    {
+                        if let Some(&idx) = self.reg_to_elem.get(&elem_reg) {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                self.defaults.entry(idx)
+                            {
+                                e.insert(def_expr);
+                                self.reg_to_elem.insert(dst_reg, idx);
+                                if self.used_after.contains(&dst_reg) {
+                                    self.elements[idx] = Some(dst_reg);
+                                }
+                                continue;
+                            }
+                            self.has_unmodeled = true;
+                            continue;
+                        }
+                    }
+                    // If the guard checks an element register against `undefined`
+                    // with a more complex body, don't silently drop it.
+                    if condition_tests_element_reg(condition, &self.reg_to_elem) {
+                        self.has_unmodeled = true;
+                        continue;
+                    }
                     self.walk(then_body);
                     self.walk(else_body);
                 }
@@ -459,4 +550,63 @@ impl WalkState<'_> {
             }
         }
     }
+}
+
+fn reg_compared_to_undefined(cond: &Expression) -> Option<(u32, bool)> {
+    use crate::ir::{BinaryOp, Constant};
+    let Expression::Binary { op, left, right } = cond else {
+        return None;
+    };
+    let is_eq = match op {
+        BinaryOp::StrictEq | BinaryOp::Eq => true,
+        BinaryOp::StrictNeq | BinaryOp::Neq => false,
+        _ => return None,
+    };
+    let is_undef =
+        |e: &Expression| matches!(e, Expression::Value(Value::Constant(Constant::Undefined)));
+    let reg_of = |e: &Expression| match e {
+        Expression::Value(Value::Binding(Binding::Register(r))) => Some(*r),
+        _ => None,
+    };
+    if let Some(r) = reg_of(left) {
+        if is_undef(right) {
+            return Some((r, is_eq));
+        }
+    }
+    if let Some(r) = reg_of(right) {
+        if is_undef(left) {
+            return Some((r, is_eq));
+        }
+    }
+    None
+}
+
+fn match_undefined_default_guard(
+    cond: &Expression,
+    then_body: &[Statement],
+    else_body: &[Statement],
+) -> Option<(u32, u32, Expression)> {
+    let (elem_reg, is_eq) = reg_compared_to_undefined(cond)?;
+    let body = if is_eq && else_body.is_empty() {
+        then_body
+    } else if !is_eq && then_body.is_empty() {
+        else_body
+    } else {
+        return None;
+    };
+    if body.len() != 1 {
+        return None;
+    }
+    if let Statement::Assign {
+        target: AssignTarget::Binding(Binding::Register(dst)),
+        value,
+    } = &body[0]
+    {
+        return Some((elem_reg, *dst, value.clone()));
+    }
+    None
+}
+
+fn condition_tests_element_reg(cond: &Expression, reg_to_elem: &HashMap<u32, usize>) -> bool {
+    reg_compared_to_undefined(cond).is_some_and(|(r, _)| reg_to_elem.contains_key(&r))
 }

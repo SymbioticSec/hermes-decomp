@@ -52,6 +52,8 @@ impl HermesService {
         Parameters(params): Parameters<PatchStringParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
+            let target =
+                self.validate_write_path(&params.output_path, Some(&loaded.path), false)?;
             let mut file = loaded.file.clone();
             let opts = PatchOptions::default();
             let out = if let Some(id) = params.id {
@@ -62,11 +64,10 @@ impl HermesService {
                 return Err(McpError::invalid_params("provide id or old_value", None));
             }
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&params.output_path, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Patched string → {} ({} bytes)",
-                params.output_path,
+                target.display(),
                 out.len()
             ))]))
         })
@@ -80,6 +81,8 @@ impl HermesService {
         Parameters(params): Parameters<InjectStubParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
+            let target =
+                self.validate_write_path(&params.output_path, Some(&loaded.path), false)?;
             let kind = match params.kind.as_str() {
                 "nop" => InjectStubKind::NopPad,
                 "log" => InjectStubKind::LogEntry,
@@ -99,11 +102,12 @@ impl HermesService {
                 &PatchOptions::default(),
             )
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&params.output_path, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Injected {} stub into function {} → {}",
-                params.kind, params.function_id, params.output_path
+                params.kind,
+                params.function_id,
+                target.display()
             ))]))
         })
     }
@@ -116,6 +120,8 @@ impl HermesService {
         Parameters(params): Parameters<PatchFunctionParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
+            let target =
+                self.validate_write_path(&params.output_path, Some(&loaded.path), false)?;
             let mut file = loaded.file.clone();
             let insns = parse_hasm_with_context(&params.hasm, &loaded.format, &file)
                 .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
@@ -127,36 +133,62 @@ impl HermesService {
                 &PatchOptions::default(),
             )
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            std::fs::write(&params.output_path, &out)
-                .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+            self.write_file_safely(&target, &out)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Assembled function {} → {} ({} bytes)",
                 params.function_id,
-                params.output_path,
+                target.display(),
                 out.len()
             ))]))
         })
     }
 
     #[tool(
-        description = "Create a minimal valid .hbc from scratch and write it. Legacy layout for version 96 and lower, modern layout for version 97 and newer."
+        description = "Create a minimal valid .hbc from scratch and write it. Legacy layout for version 96 and lower, modern layout for version 97 to 99."
     )]
     fn create_hbc(
         &self,
         Parameters(params): Parameters<CreateHbcParams>,
     ) -> Result<CallToolResult, McpError> {
-        let out = create_minimal(&CreateOptions {
-            version: params.version,
-            global_body: Vec::new(),
-            strings: Vec::new(),
-        })
+        if !(40..=99).contains(&params.version) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "Unsupported HBC version {} (supported range: 40..=99)",
+                    params.version
+                ),
+                None,
+            ));
+        }
+        let loaded_path = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.path.clone());
+        let target =
+            self.validate_write_path(&params.output_path, loaded_path.as_deref(), false)?;
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            create_minimal(&CreateOptions {
+                version: params.version,
+                global_body: Vec::new(),
+                strings: Vec::new(),
+            })
+        }))
+        .map_err(|p| {
+            McpError::internal_error(
+                format!(
+                    "Internal panic: {}",
+                    super::format_panic_payload(p.as_ref())
+                ),
+                None,
+            )
+        })?
         .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-        std::fs::write(&params.output_path, &out)
-            .map_err(|e| McpError::internal_error(format!("write: {e}"), None))?;
+        self.write_file_safely(&target, &out)?;
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Created minimal HBC v{} → {} ({} bytes)",
             params.version,
-            params.output_path,
+            target.display(),
             out.len()
         ))]))
     }
@@ -169,6 +201,12 @@ impl HermesService {
         Parameters(params): Parameters<FridaHooksParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
+            let dir = self.validate_write_path(&params.output_dir, Some(&loaded.path), true)?;
+            for name in ["before.js", "after.js", "agent.js", "run.sh"] {
+                let p = dir.join(name);
+                let _ =
+                    self.validate_write_path(&p.to_string_lossy(), Some(&loaded.path), false)?;
+            }
             let mut opts = FridaHookOptions {
                 module_id: params.module_id,
                 ..Default::default()
@@ -182,8 +220,7 @@ impl HermesService {
             }
             let bundle = generate_frida_for_file(&loaded.file, &loaded.format, opts)
                 .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            let dir = std::path::Path::new(&params.output_dir);
-            std::fs::create_dir_all(dir)
+            std::fs::create_dir_all(&dir)
                 .map_err(|e| McpError::internal_error(format!("mkdir: {e}"), None))?;
             for (name, body) in [
                 ("before.js", &bundle.before_js),
@@ -191,15 +228,14 @@ impl HermesService {
                 ("agent.js", &bundle.agent_js),
                 ("run.sh", &bundle.run_sh),
             ] {
-                std::fs::write(dir.join(name), body)
-                    .map_err(|e| McpError::internal_error(format!("write {name}: {e}"), None))?;
+                self.write_file_safely(&dir.join(name), body.as_bytes())?;
             }
             Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Wrote Frida hooks for module {} ({} exports: {}) → {}",
                 bundle.module_id,
                 bundle.exports.len(),
                 bundle.exports.join(", "),
-                params.output_dir
+                dir.display()
             ))]))
         })
     }

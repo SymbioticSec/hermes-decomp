@@ -1,3 +1,4 @@
+use super::budget::DecodeBudget;
 use crate::error::{Error, Result};
 use crate::file::structure::{
     ShapeTableEntry, StringKindEntry, StringKindType, StringTableEntry, TableEntry,
@@ -102,12 +103,53 @@ pub fn parse_pair_table(reader: &mut ByteReader<'_>, count: u32) -> Result<Vec<(
     Ok(entries)
 }
 
+// Charge the storage every in-range entry points at. Hermes gives each entry its
+// own bytes, so a valid table costs at most its storage; entries that all share
+// one large buffer cost a multiple of it.
+pub fn charge_table_entries(
+    entries: &[TableEntry],
+    storage_len: usize,
+    what: &str,
+    budget: &mut DecodeBudget,
+) -> Result<()> {
+    for entry in entries {
+        let length = entry.length as usize;
+        if (entry.offset as usize).saturating_add(length) <= storage_len {
+            budget.charge(what, length)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_string_table(
     string_count: u32,
     kinds: &[StringKindEntry],
     small_entries: &[u32],
     overflow_entries: &[(u32, u32)],
     storage: &[u8],
+) -> Result<Vec<StringTableEntry>> {
+    let input_len = storage
+        .len()
+        .saturating_add(std::mem::size_of_val(small_entries))
+        .saturating_add(std::mem::size_of_val(overflow_entries));
+    decode_string_table_with_budget(
+        string_count,
+        kinds,
+        small_entries,
+        overflow_entries,
+        storage,
+        &mut DecodeBudget::for_input_len(input_len),
+    )
+}
+
+// `decode_string_table`, charging every decoded string to `budget`.
+pub fn decode_string_table_with_budget(
+    string_count: u32,
+    kinds: &[StringKindEntry],
+    small_entries: &[u32],
+    overflow_entries: &[(u32, u32)],
+    storage: &[u8],
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<StringTableEntry>> {
     // A corrupt or mis-read header can carry a string_count far larger than the
     // actual small-entry table; clamp so both the allocations and the loops
@@ -182,6 +224,13 @@ pub fn decode_string_table(
             }
         };
 
+        budget.charge(
+            "the string table",
+            value
+                .len()
+                .saturating_add(std::mem::size_of::<StringTableEntry>()),
+        )?;
+
         let is_identifier = expanded_kinds
             .get(i)
             .copied()
@@ -196,4 +245,45 @@ pub fn decode_string_table(
     }
 
     Ok(strings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `count` small entries that all defer to the overflow table, each overflow
+    // entry covering the whole of `storage`.
+    fn decode_shared(count: usize, storage: &[u8], limit: usize) -> Result<Vec<StringTableEntry>> {
+        decode_string_table_with_budget(
+            count as u32,
+            &[],
+            &vec![STRING_ENTRY_LENGTH_OVERFLOW << STRING_ENTRY_LENGTH_SHIFT; count],
+            &vec![(0, storage.len() as u32); count],
+            storage,
+            &mut DecodeBudget::with_limit(limit),
+        )
+    }
+
+    #[test]
+    fn overflow_entries_sharing_one_buffer_hit_the_budget() {
+        let storage = vec![b'a'; 1024];
+        let strings = decode_shared(4, &storage, 64 * 1024).unwrap();
+        assert!(strings.iter().all(|s| s.value.len() == 1024));
+        assert!(matches!(
+            decode_shared(1000, &storage, 64 * 1024),
+            Err(Error::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn table_entries_are_charged_only_when_in_range() {
+        let entry = |offset, length| TableEntry { offset, length };
+        let charge = |entries: &[TableEntry], limit| {
+            charge_table_entries(entries, 100, "t", &mut DecodeBudget::with_limit(limit))
+        };
+        charge(&[entry(0, 60), entry(60, 40)], 100).unwrap();
+        // Out of range: nothing will be decoded for it.
+        charge(&[entry(u32::MAX, u32::MAX)], 0).unwrap();
+        assert!(charge(&[entry(0, 60), entry(0, 60)], 100).is_err());
+    }
 }

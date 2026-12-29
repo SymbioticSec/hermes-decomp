@@ -1,8 +1,11 @@
 use crate::ir::{
     AssignTarget, Binding, BlockId, Constant, Expression, PropertyKey, Statement, Value, CFG,
 };
+use crate::transforms::effects::Effects;
 use std::collections::BTreeMap;
 
+mod increments;
+mod object_rest;
 mod reaching_passes;
 mod substitute;
 
@@ -29,6 +32,8 @@ pub fn propagate(cfg: &mut CFG, config: &PropagationConfig) {
     } else {
         config.max_iterations
     };
+
+    object_rest::lower_object_rest(cfg);
 
     // Global copies of loop-/branch-invariant values (a register defined exactly
     // once as a Parameter, Global, or Constant, possibly through a copy chain).
@@ -61,6 +66,8 @@ pub fn propagate(cfg: &mut CFG, config: &PropagationConfig) {
             break;
         }
     }
+
+    increments::spell_out_increments(cfg);
 }
 
 // Registers defined exactly once with an invariant value (Parameter / Global /
@@ -126,6 +133,7 @@ fn propagate_block(cfg: &mut CFG, block_id: BlockId) -> bool {
     // Block-local copies only; the globally-invariant ones were already
     // substituted whole-function in `propagate`.
     let mut copies: BTreeMap<u32, Expression> = BTreeMap::new();
+    let mut stale = StaleCopies::default();
     let mut changed = false;
 
     // Take ownership instead of cloning
@@ -134,9 +142,24 @@ fn propagate_block(cfg: &mut CFG, block_id: BlockId) -> bool {
 
     for stmt in statements {
         // Substitute uses
-        let substituted = substitute_stmt(&stmt, &copies);
+        let mut substituted = substitute_stmt(&stmt, &copies);
+        stale.restore_receiver(&mut substituted);
         if substituted != stmt {
             changed = true;
+        }
+
+        // A copy that reads a property or a captured variable ends where that
+        // may change: `a = globalThis.n; inc(); return a` is not `return n`.
+        if copies.values().any(reads_shared_state) {
+            let effects = Effects::of_stmt(&substituted);
+            copies.retain(|r, value| {
+                let holds =
+                    !reads_shared_state(value) || !Effects::of_expr(value).conflicts_with(&effects);
+                if !holds {
+                    stale.values.insert(*r, value.clone());
+                }
+                holds
+            });
         }
 
         // Track definitions
@@ -151,6 +174,7 @@ fn propagate_block(cfg: &mut CFG, block_id: BlockId) -> bool {
             // become `print(undefined)`), since copies store a register reference
             // rather than a snapshot of the value.
             copies.retain(|_, v| !crate::ir::expr_uses_register(v, *r));
+            stale.define(*r, value);
             if is_propagatable(value) {
                 copies.insert(*r, value.clone());
             } else {
@@ -182,6 +206,68 @@ fn propagate_block(cfg: &mut CFG, block_id: BlockId) -> bool {
     }
 
     changed
+}
+
+// Whether evaluating a copied value again could give another result. The
+// constants, the parameters and the registers (tracked apart) cannot.
+fn reads_shared_state(value: &Expression) -> bool {
+    match value {
+        Expression::Value(v) => matches!(v, Value::Binding(Binding::ClosureVar { .. })),
+        _ => Effects::of_expr(value).reads_memory,
+    }
+}
+
+// Copies that may no longer be read again, kept for the one place that does not
+// evaluate them: the receiver of a method call. `foo.bar(f())` compiles to
+//
+//   r1 = foo; r2 = r1.bar; r3 = f(); r2.call(r1, r3)
+//
+// where `r1` still has to be recognized as the `foo` that `bar` was read from,
+// otherwise every such call would need a temporary for its receiver.
+#[derive(Default)]
+struct StaleCopies {
+    values: BTreeMap<u32, Expression>,
+    // Register holding a method -> the shared value it was read from.
+    receivers: BTreeMap<u32, Expression>,
+}
+
+impl StaleCopies {
+    fn define(&mut self, reg: u32, value: &Expression) {
+        self.values.remove(&reg);
+        self.receivers.remove(&reg);
+        if let Expression::Member { object, .. } = value {
+            if reads_shared_state(object) {
+                self.receivers.insert(reg, (**object).clone());
+            }
+        }
+    }
+
+    fn restore_receiver(&self, stmt: &mut Statement) {
+        if self.values.is_empty() {
+            return;
+        }
+        let (Statement::Assign { value, .. }
+        | Statement::Expr(value)
+        | Statement::Return(Some(value))) = stmt
+        else {
+            return;
+        };
+        let Expression::Call { callee, arguments } = value else {
+            return;
+        };
+        let Expression::Value(Value::Binding(Binding::Register(method))) = &**callee else {
+            return;
+        };
+        let Some(Expression::Value(Value::Binding(Binding::Register(this)))) = arguments.first()
+        else {
+            return;
+        };
+        if let Some(receiver) = self.receivers.get(method) {
+            if self.values.get(this) == Some(receiver) {
+                arguments[0] = receiver.clone();
+            }
+        }
+    }
 }
 
 fn is_propagatable(expr: &Expression) -> bool {

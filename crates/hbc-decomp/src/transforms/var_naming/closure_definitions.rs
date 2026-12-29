@@ -3,16 +3,16 @@ use super::closure_usage::{
     collect_closure_usage_in_stmt, ident_from_property, is_closure_name, is_usable_object_key,
     unique_object_key, ClosureUsageInfo,
 };
+use super::slot_names::{is_factory_role, param_stored_in, separate_param_names, Slot, SlotNames};
 use crate::analysis::metro::FactoryRoles;
 use crate::analysis::{ClosureContext, ClosureSlotValue};
 use crate::ir::{AssignTarget, Binding, Expression, Statement, Value, Visitor};
 use std::collections::BTreeMap;
 
-// Cross-function closure naming: aggregates usage of `closure_N` across sibling functions
-// (children of the same parent) to infer one consistent name per parent slot.
+// Cross-function closure naming: aggregates the usage of a slot across every function
+// that reads it, to infer one consistent name for it.
 //
-// After closure resolution, `closure_N` in function X refers to slot N of X's parent.
-// If sibling functions A, B, C all reference `closure_3.setToken()`, we infer "authStore"
+// If functions A, B, C all call `setToken()` on the same slot, we infer "authStore"
 // once and apply it everywhere, no `authStore`/`authStore2` inconsistency.
 //
 // Object-key ground truth (`{ login: closure_1_0 }`) also fills the parent
@@ -25,91 +25,36 @@ pub fn rename_closure_variables_cross_function(
     closure_ctx: &mut ClosureContext,
     param_names: &mut BTreeMap<u32, Vec<Option<String>>>,
 ) -> usize {
-    use std::collections::HashSet;
-
-    // Phase 1: Collect usage per (parent_id, slot) across ALL functions
-    // Key = (parent_function_id, slot_number)
-    let mut slot_usage: BTreeMap<(u32, u32), ClosureUsageInfo> = BTreeMap::new();
-    // Track which (func_id, closure_name) maps to which (parent_id, slot)
-    let mut func_closure_to_slot: Vec<(u32, String, u32, u32)> = Vec::new(); // (func_id, closure_name, parent_id, slot)
-
-    let mut all_ir_keys: Vec<_> = all_ir.keys().copied().collect();
-    all_ir_keys.sort();
-    for func_id in all_ir_keys {
-        let stmts = &all_ir[&func_id];
-        // Collect usage in this function
+    // Phase 1: Collect usage per slot across ALL functions
+    let mut table = SlotNames::build(all_ir, closure_ctx);
+    let mut slot_usage: BTreeMap<Slot, ClosureUsageInfo> = BTreeMap::new();
+    for (&func_id, stmts) in all_ir.iter() {
         let mut usage_map: BTreeMap<String, ClosureUsageInfo> = BTreeMap::new();
-        for stmt in stmts.iter() {
+        for stmt in stmts {
             collect_closure_usage_in_stmt(stmt, &mut usage_map);
         }
-
-        // Map each closure_N to its parent slot
-        let parent_id = closure_ctx.parent_function.get(&func_id).copied();
-
-        let mut usage_items: Vec<_> = usage_map.into_iter().collect();
-        usage_items.sort_by(|a, b| a.0.cmp(&b.0));
-        for (closure_name, info) in usage_items {
-            if let Some((level, slot)) = parse_closure_capture(&closure_name) {
-                // Single-number `closure_N` is an ancestor capture whose slot
-                // had no name when it was baked; the bake recorded its exact
-                // (level, slot), and that owner is the key. The direct parent is
-                // only a fallback for a name with no record: a class method's
-                // direct parent is the class scope, and keying on it split the
-                // owner (`dependencyMap3`) from its readers (`closure_105`).
-                // Two-number `closure_{level}_{slot}` walks `level` hops.
-                // Keying single-number names on the recorded owner instead was
-                // measured worse (127 349 to 130 029 undeclared names on the
-                // reference bundle): the direct parent stays the key here, and
-                // the record serves the late inherit pass only.
-                let (pid, slot) = if level == 0 {
-                    (parent_id, slot)
-                } else {
-                    (closure_ctx.slot_owner(func_id, level), slot)
-                };
-
-                if let Some(pid) = pid {
-                    let key = (pid, slot);
-                    func_closure_to_slot.push((func_id, closure_name.clone(), pid, slot));
-
-                    // Merge usage into the aggregated slot info
-                    let agg = slot_usage.entry(key).or_default();
-                    agg.properties.extend(info.properties);
-                    agg.methods.extend(info.methods);
-                    agg.object_keys.extend(info.object_keys);
-                    if info.called_as_function {
-                        agg.called_as_function = true;
-                    }
-                    agg.indexed_accesses += info.indexed_accesses;
-                    if info.spread {
-                        agg.spread = true;
-                    }
-                }
-            }
+        for (closure_name, info) in usage_map {
+            let Some(slot) = table.slot(func_id, &closure_name) else {
+                continue;
+            };
+            let agg = slot_usage.entry(slot).or_default();
+            agg.properties.extend(info.properties);
+            agg.methods.extend(info.methods);
+            agg.object_keys.extend(info.object_keys);
+            agg.called_as_function |= info.called_as_function;
+            agg.indexed_accesses += info.indexed_accesses;
+            agg.spread |= info.spread;
         }
     }
 
-    if slot_usage.is_empty() {
-        return apply_object_key_literals(all_ir, closure_ctx, param_names);
-    }
-
-    // Phase 2: Infer one name per (parent_id, slot) from aggregated usage
-    let mut slot_names: BTreeMap<(u32, u32), String> = BTreeMap::new();
-    // Slots whose name came from an object/member key (ground truth) — these
-    // also name the parameter stored into the slot.
-    let mut object_key_slots: HashSet<(u32, u32)> = HashSet::new();
-    // Track used names PER PARENT to avoid collisions only among siblings
-    let mut per_parent_used: BTreeMap<u32, HashSet<String>> = BTreeMap::new();
-
-    let mut slot_usage_keys: Vec<_> = slot_usage.keys().copied().collect();
-    slot_usage_keys.sort();
-    for key in &slot_usage_keys {
-        let info = &slot_usage[key];
-        let (parent_id, slot) = *key;
+    // Phase 2: Infer one name per slot from the aggregated usage
+    let mut slot_names: BTreeMap<Slot, String> = BTreeMap::new();
+    for (&slot, info) in &slot_usage {
         // Try to get a name hint from ClosureContext (what value was stored in this slot)
         let slot_hint = closure_ctx
             .function_closures
-            .get(&parent_id)
-            .and_then(|ci| ci.slots.get(&slot))
+            .get(&slot.0)
+            .and_then(|ci| ci.slots.get(&slot.1))
             .map(|sv| match sv {
                 ClosureSlotValue::Variable(v) => v.as_str(),
                 ClosureSlotValue::Function { name: Some(n), .. } => n.as_str(),
@@ -118,237 +63,34 @@ pub fn rename_closure_variables_cross_function(
             })
             .filter(|s| !s.is_empty());
         let from_key = unique_object_key(info);
-        if let Some(inferred) = infer_name_from_closure_usage(info, slot_hint) {
-            // `lib`/`mod`/`obj` are type fallbacks. Do not paint an ancestor
-            // capture with them: they stick and hide a later object-key name
-            // (`{ login: closure_1_0 }` only appears after reconstruct).
-            if from_key.is_none() && is_weak_usage_name(&inferred) {
-                continue;
-            }
-            let used = per_parent_used.entry(parent_id).or_default();
-            let unique = make_unique_name(&inferred, used);
-            if from_key.as_deref() == Some(inferred.as_str()) {
-                object_key_slots.insert(*key);
-            }
-            slot_names.insert(*key, unique);
+        let Some(inferred) = infer_name_from_closure_usage(info, slot_hint) else {
+            continue;
+        };
+        // `lib`/`mod`/`obj` are type fallbacks. Do not paint a slot with them:
+        // they stick and hide a later object-key name (`{ login: closure_1_0 }`
+        // only appears after reconstruct).
+        if from_key.is_none() && is_weak_usage_name(&inferred) {
+            continue;
         }
+        // An object key is ground truth for the parameter stored in the slot too.
+        if from_key.as_deref() == Some(inferred.as_str()) {
+            if let Some(idx) = param_stored_in(&table, slot, closure_ctx, param_names) {
+                let owner = closure_ctx.scope_function(slot.0);
+                fill_param_name(param_names, owner, idx, &inferred);
+            }
+        }
+        slot_names.insert(slot, inferred);
     }
 
-    // Phase 3: Build per-function rename maps and apply
-    // Group the func_closure_to_slot entries by func_id
-    let mut per_func_renames: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
-    for (func_id, closure_name, parent_id, slot) in &func_closure_to_slot {
-        if let Some(new_name) = slot_names.get(&(*parent_id, *slot)) {
-            per_func_renames
-                .entry(*func_id)
-                .or_default()
-                .insert(closure_name.clone(), new_name.clone());
-        }
-    }
-
-    // The slot owner writes `closure_{slot} = param`. Rename that binding too,
-    // and fill the parameter from an object-key name. Look up the param index
-    // before rewriting the slot value (`arg0` → `login`).
-    for ((parent_id, slot), new_name) in &slot_names {
-        let owner_var = format!("closure_{slot}");
-        per_func_renames
-            .entry(*parent_id)
-            .or_default()
-            .entry(owner_var)
-            .or_insert_with(|| new_name.clone());
-        if object_key_slots.contains(&(*parent_id, *slot)) {
-            if let Some(idx) =
-                param_index_stored_in_slot(*parent_id, *slot, closure_ctx, all_ir, param_names)
-            {
-                fill_param_name(param_names, *parent_id, idx, new_name);
-            }
-        }
-        closure_ctx.update_slot_variable(*parent_id, *slot, new_name.clone());
-    }
-
-    let mut total_renamed = 0;
-    if !slot_names.is_empty() {
-        let mut rename_keys: Vec<_> = per_func_renames.keys().copied().collect();
-        rename_keys.sort();
-        for func_id in &rename_keys {
-            let renames = &per_func_renames[func_id];
-            if let Some(stmts) = all_ir.get_mut(func_id) {
-                total_renamed += renames.len();
-                crate::analysis::naming::rename_variables_in_stmts(stmts, renames);
-            }
-        }
-    }
+    // Phase 3: Rename each slot in its owner and in every function that reads it
+    let mut total_renamed = table.rename(&slot_names, all_ir, closure_ctx);
 
     // After folding / reconstruct, `{ login: closure_1_0 }` (or `{ login: lib }`
     // if a weak name already stuck) is visible. Apply the key even when usage
     // collection saw no object literal.
-    total_renamed += apply_object_key_literals(all_ir, closure_ctx, param_names);
+    total_renamed += apply_object_key_literals(&mut table, all_ir, closure_ctx, param_names);
+    separate_param_names(all_ir, closure_ctx, param_names);
     total_renamed
-}
-
-// Parse a closure capture into (level, slot).
-// `closure_5` / `c5` → (0, 5)  (single-number: parent env, W10 convention)
-// `closure_1_5` → (1, 5)        (ancestor at level 1, slot 5)
-fn parse_closure_capture(name: &str) -> Option<(u32, u32)> {
-    if let Some(rest) = name.strip_prefix("closure_") {
-        if let Some((level, slot)) = rest.split_once('_') {
-            if !level.is_empty()
-                && level.chars().all(|c| c.is_ascii_digit())
-                && !slot.is_empty()
-                && slot.chars().all(|c| c.is_ascii_digit())
-            {
-                let l: u32 = level.parse().ok()?;
-                let s: u32 = slot.parse().ok()?;
-                if l == 0 {
-                    return None;
-                }
-                return Some((l, s));
-            }
-        }
-        let s: u32 = rest.parse().ok()?;
-        return Some((0, s));
-    }
-    if let Some(n) = name.strip_prefix('c') {
-        if !n.is_empty() && n.len() <= 6 && n.chars().all(|c| c.is_ascii_digit()) {
-            return Some((0, n.parse().ok()?));
-        }
-    }
-    None
-}
-
-fn param_index_stored_in_slot(
-    parent_id: u32,
-    slot: u32,
-    closure_ctx: &ClosureContext,
-    all_ir: &BTreeMap<u32, Vec<Statement>>,
-    param_names: &BTreeMap<u32, Vec<Option<String>>>,
-) -> Option<u32> {
-    let mut slot_var: Option<&str> = None;
-    if let Some(info) = closure_ctx.function_closures.get(&parent_id) {
-        if let Some(ClosureSlotValue::Variable(v)) = info.slots.get(&slot) {
-            slot_var = Some(v.as_str());
-            if let Some(idx) = FactoryRoles::extract_param_index(v) {
-                return Some(idx);
-            }
-            if let Some(names) = param_names.get(&parent_id) {
-                for (i, n) in names.iter().enumerate() {
-                    if n.as_deref() == Some(v.as_str()) {
-                        return Some(i as u32);
-                    }
-                }
-            }
-        }
-    }
-    let stmts = all_ir.get(&parent_id)?;
-    param_index_from_slot_store(
-        stmts,
-        slot,
-        slot_var,
-        param_names.get(&parent_id).map(|v| v.as_slice()),
-    )
-}
-
-fn param_index_from_slot_store(
-    stmts: &[Statement],
-    slot: u32,
-    slot_var: Option<&str>,
-    param_names: Option<&[Option<String>]>,
-) -> Option<u32> {
-    let owner = format!("closure_{slot}");
-    for stmt in stmts {
-        if let Some(idx) =
-            param_index_from_slot_store_stmt(stmt, slot, &owner, slot_var, param_names)
-        {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn param_index_from_slot_store_stmt(
-    stmt: &Statement,
-    slot: u32,
-    owner: &str,
-    slot_var: Option<&str>,
-    param_names: Option<&[Option<String>]>,
-) -> Option<u32> {
-    match stmt {
-        Statement::Assign { target, value } => {
-            let writes_slot = match target {
-                AssignTarget::Binding(Binding::Variable(n))
-                    if n == owner || slot_var.is_some_and(|s| n == s) =>
-                {
-                    true
-                }
-                AssignTarget::Binding(Binding::ClosureVar { level: 0, slot: s }) if *s == slot => {
-                    true
-                }
-                _ => false,
-            };
-            if writes_slot {
-                if let Some(idx) = param_index_of_expr(value, param_names) {
-                    return Some(idx);
-                }
-            }
-            None
-        }
-        Statement::Let { name, value, .. }
-            if name == owner || slot_var.is_some_and(|s| name == s) =>
-        {
-            param_index_of_expr(value, param_names)
-        }
-        Statement::If {
-            then_body,
-            else_body,
-            ..
-        } => param_index_from_slot_store(then_body, slot, slot_var, param_names)
-            .or_else(|| param_index_from_slot_store(else_body, slot, slot_var, param_names)),
-        Statement::While { body, .. }
-        | Statement::DoWhile { body, .. }
-        | Statement::For { body, .. }
-        | Statement::ForIn { body, .. }
-        | Statement::ForOf { body, .. }
-        | Statement::Block(body) => param_index_from_slot_store(body, slot, slot_var, param_names),
-        Statement::TryCatch {
-            try_body,
-            catch_body,
-            finally_body,
-            ..
-        } => param_index_from_slot_store(try_body, slot, slot_var, param_names)
-            .or_else(|| param_index_from_slot_store(catch_body, slot, slot_var, param_names))
-            .or_else(|| param_index_from_slot_store(finally_body, slot, slot_var, param_names)),
-        Statement::Switch { cases, default, .. } => {
-            for (_, body) in cases {
-                if let Some(idx) = param_index_from_slot_store(body, slot, slot_var, param_names) {
-                    return Some(idx);
-                }
-            }
-            default
-                .as_ref()
-                .and_then(|d| param_index_from_slot_store(d, slot, slot_var, param_names))
-        }
-        _ => None,
-    }
-}
-
-fn param_index_of_expr(value: &Expression, param_names: Option<&[Option<String>]>) -> Option<u32> {
-    match value {
-        Expression::Value(Value::Parameter(idx)) => Some(*idx),
-        Expression::Value(Value::Binding(Binding::Variable(n))) => {
-            if let Some(idx) = FactoryRoles::extract_param_index(n) {
-                return Some(idx);
-            }
-            if let Some(names) = param_names {
-                for (i, name) in names.iter().enumerate() {
-                    if name.as_deref() == Some(n.as_str()) {
-                        return Some(i as u32);
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 fn fill_param_name(
@@ -407,22 +149,17 @@ fn is_renamable_from_object_key(name: &str) -> bool {
 // the captured slot / parameter from the key even when the value is no longer
 // a raw `closure_*` (a prior pass may have painted it `lib`).
 fn apply_object_key_literals(
+    table: &mut SlotNames,
     all_ir: &mut BTreeMap<u32, Vec<Statement>>,
     closure_ctx: &mut ClosureContext,
     param_names: &mut BTreeMap<u32, Vec<Option<String>>>,
 ) -> usize {
-    let fids: Vec<u32> = all_ir.keys().copied().collect();
-    // (owner, slot) -> unique key, or None if ambiguous
-    let mut slot_keys: BTreeMap<(u32, u32), Option<String>> = BTreeMap::new();
-    // (func, var) -> key, for the rename in that function
-    let mut var_keys: BTreeMap<(u32, String), String> = BTreeMap::new();
+    // slot -> unique key, or None if ambiguous
+    let mut slot_keys: BTreeMap<Slot, Option<String>> = BTreeMap::new();
     // Same-function `{ login: arg0 }` / Parameter
     let mut direct_params: Vec<(u32, u32, String)> = Vec::new();
 
-    for fid in &fids {
-        let Some(stmts) = all_ir.get(fid) else {
-            continue;
-        };
+    for (&fid, stmts) in all_ir.iter() {
         let mut hits = ObjectKeyHits::default();
         for s in stmts {
             hits.visit_statement(s);
@@ -432,29 +169,27 @@ fn apply_object_key_literals(
                 continue;
             }
             if let Some(idx) = hit.param {
-                direct_params.push((*fid, idx, hit.key.clone()));
+                direct_params.push((fid, idx, hit.key.clone()));
             }
             let Some(var) = hit.var else { continue };
             if !is_renamable_from_object_key(&var) {
                 continue;
             }
             if let Some(idx) = FactoryRoles::extract_param_index(&var) {
-                direct_params.push((*fid, idx, hit.key.clone()));
+                direct_params.push((fid, idx, hit.key.clone()));
             }
-            if let Some((owner, slot)) = resolve_var_to_slot(*fid, &var, closure_ctx) {
-                if slot_is_metro_role(closure_ctx, owner, slot) {
+            if let Some(slot) = table.slot(fid, &var) {
+                if slot_is_metro_role(closure_ctx, slot) {
                     continue;
                 }
-                match slot_keys.get(&(owner, slot)) {
-                    None => {
-                        slot_keys.insert((owner, slot), Some(hit.key.clone()));
-                    }
-                    Some(Some(existing)) if existing != &hit.key => {
-                        slot_keys.insert((owner, slot), None);
-                    }
-                    _ => {}
-                }
-                var_keys.insert((*fid, var), hit.key);
+                slot_keys
+                    .entry(slot)
+                    .and_modify(|key| {
+                        if key.as_deref() != Some(hit.key.as_str()) {
+                            *key = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(hit.key.clone()));
             }
         }
     }
@@ -463,48 +198,17 @@ fn apply_object_key_literals(
         fill_param_name(param_names, *fid, *idx, key);
     }
 
-    let mut total = 0;
-    let mut per_func: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
-    for ((owner, slot), key) in &slot_keys {
-        let Some(key) = key else { continue };
-        if let Some(idx) =
-            param_index_stored_in_slot(*owner, *slot, closure_ctx, all_ir, param_names)
-        {
-            fill_param_name(param_names, *owner, idx, key);
-        }
-        let owner_var = format!("closure_{slot}");
-        per_func
-            .entry(*owner)
-            .or_default()
-            .entry(owner_var)
-            .or_insert_with(|| key.clone());
-        if let Some(info) = closure_ctx.function_closures.get(owner) {
-            if let Some(ClosureSlotValue::Variable(v)) = info.slots.get(slot) {
-                if is_renamable_from_object_key(v) {
-                    per_func
-                        .entry(*owner)
-                        .or_default()
-                        .entry(v.clone())
-                        .or_insert_with(|| key.clone());
-                }
-            }
-        }
-        closure_ctx.update_slot_variable(*owner, *slot, key.clone());
-    }
-    for ((fid, var), key) in var_keys {
-        per_func.entry(fid).or_default().entry(var).or_insert(key);
-    }
-
-    let mut keys: Vec<u32> = per_func.keys().copied().collect();
-    keys.sort();
-    for fid in keys {
-        let renames = &per_func[&fid];
-        if let Some(stmts) = all_ir.get_mut(&fid) {
-            total += renames.len();
-            crate::analysis::naming::rename_variables_in_stmts(stmts, renames);
+    let wanted: BTreeMap<Slot, String> = slot_keys
+        .into_iter()
+        .filter_map(|(slot, key)| Some((slot, key?)))
+        .collect();
+    for (&slot, key) in &wanted {
+        if let Some(idx) = param_stored_in(table, slot, closure_ctx, param_names) {
+            let owner = closure_ctx.scope_function(slot.0);
+            fill_param_name(param_names, owner, idx, key);
         }
     }
-    total
+    table.rename(&wanted, all_ir, closure_ctx)
 }
 
 #[derive(Default)]
@@ -558,59 +262,14 @@ impl ObjectKeyHits {
     }
 }
 
-fn slot_is_metro_role(closure_ctx: &ClosureContext, owner: u32, slot: u32) -> bool {
+fn slot_is_metro_role(closure_ctx: &ClosureContext, (scope, slot): Slot) -> bool {
     matches!(
         closure_ctx
             .function_closures
-            .get(&owner)
+            .get(&scope)
             .and_then(|info| info.slots.get(&slot)),
-        Some(ClosureSlotValue::Variable(v))
-            if matches!(
-                v.as_str(),
-                "require"
-                    | "dependencyMap"
-                    | "exports"
-                    | "module"
-                    | "global"
-                    | "importDefault"
-                    | "importAll"
-                    | "args"
-            )
+        Some(ClosureSlotValue::Variable(v)) if is_factory_role(v)
     )
-}
-
-fn resolve_var_to_slot(
-    func_id: u32,
-    name: &str,
-    closure_ctx: &ClosureContext,
-) -> Option<(u32, u32)> {
-    if let Some((level, slot)) = parse_closure_capture(name) {
-        let owner = if level == 0 {
-            closure_ctx.parent_function.get(&func_id).copied()
-        } else {
-            closure_ctx.slot_owner(func_id, level)
-        };
-        return owner.map(|o| (o, slot));
-    }
-    // Already-renamed capture: match the current slot value walking outward.
-    let mut current = func_id;
-    for _ in 0..8 {
-        if let Some(info) = closure_ctx.function_closures.get(&current) {
-            let mut matches: Vec<u32> = info
-                .slots
-                .iter()
-                .filter_map(|(&slot, val)| match val {
-                    ClosureSlotValue::Variable(v) if v == name => Some(slot),
-                    _ => None,
-                })
-                .collect();
-            if matches.len() == 1 {
-                return Some((current, matches.remove(0)));
-            }
-        }
-        current = *closure_ctx.parent_function.get(&current)?;
-    }
-    None
 }
 
 // Single-function fallback (for functions without a known parent in ClosureContext).
@@ -845,15 +504,6 @@ mod tests {
                 value,
             }],
         }
-    }
-
-    #[test]
-    fn parse_two_number_capture() {
-        assert_eq!(parse_closure_capture("closure_1_0"), Some((1, 0)));
-        assert_eq!(parse_closure_capture("closure_0"), Some((0, 0)));
-        assert_eq!(parse_closure_capture("closure_1_6"), Some((1, 6)));
-        assert_eq!(parse_closure_capture("c3"), Some((0, 3)));
-        assert!(parse_closure_capture("login").is_none());
     }
 
     #[test]

@@ -30,7 +30,21 @@ impl Codegen {
     }
 
     pub(super) fn format_property(&self, prop: &crate::ir::ObjectProperty) -> String {
-        use crate::ir::{Expression, PropertyKey, Value};
+        use crate::ir::{Constant, Expression, PropertyKey, Value};
+
+        // `{ __proto__: v }` sets the prototype. A literal of the IR defines a
+        // property of that name, which only the computed form does.
+        let name = match &prop.key {
+            PropertyKey::Ident(name) | PropertyKey::String(name) => Some(name),
+            PropertyKey::Computed(key) => match key.as_ref() {
+                Expression::Value(Value::Constant(Constant::String(name))) => Some(name),
+                _ => None,
+            },
+            PropertyKey::Index(_) => None,
+        };
+        if name.is_some_and(|n| n == "__proto__") {
+            return format!("[\"__proto__\"]: {}", self.generate_expr(&prop.value));
+        }
 
         // Shorthand: { x } instead of { x: x }
         if let PropertyKey::Ident(key_name) = &prop.key {

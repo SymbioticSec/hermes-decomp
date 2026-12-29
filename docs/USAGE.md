@@ -53,9 +53,11 @@ diffs between two versions smaller.
 
 Full-bundle `decompile` and runs with `-o` print **progress on stderr**.
 
-**Analysis cache:** first run writes `<input>.hdcache` next to the file
-(~0.2s reloads later). Keyed by SHA-256(bytecode) **and** SHA-256(binary).
-Delete the `.hdcache` or pass `--no-cache` to force a rebuild.
+**Analysis cache:** first run writes a `.hdcache` file in your user cache
+directory (`$XDG_CACHE_HOME/hermes-decomp` / `$HOME/.cache/hermes-decomp`), or
+in `HERMES_DECOMP_CACHE_DIR` / `--cache-dir <dir>` when set (~0.2s reloads
+later). Keyed by SHA-256(bytecode), binary fingerprint, and mode (`--deep`
+uses a separate slot). Pass `--no-cache` to force a rebuild.
 
 ### Explore / analyze
 
@@ -112,17 +114,21 @@ hermes-decomp inject-stub app.hbc --function 5 --kind log -o app2.hbc
 hermes-decomp create --version 96 -o tiny.hbc
 ```
 
-Legacy files (HBC 96 and below) are fully supported and verified against the real
-Hermes VM. `patch-string` handles both same length edits, done in place, and
-length changes, where it rebuilds the string table and relocates the tail. It
-refuses to patch Hermes packed strings whose storage overlaps another entry.
+Legacy files (HBC 96 and below) and modern files (HBC 97 to 99, 12-byte
+headers) support `patch-string` (including length changes, identifiers, and
+UTF-16), `asm` / `patch-function`, `inject-stub`, and `create`.
 
-Modern files (HBC 97 and above, with 12 byte headers) support only same length
-string patches. Length changing string patches, function resize, `inject-stub`
-resize and `create` fail cleanly on modern files. Those cases need relocation of
-the out of line large function headers, which is not implemented yet. The CLI
-prints a warning when it detects a modern file. Nothing broken is ever written,
-because unsupported cases stop with an error.
+- `patch-string` patches same-length ASCII strings in place and rebuilds the
+  string table when the length changes or non-ASCII text requires UTF-16. It
+  refuses to overwrite Hermes packed strings whose storage overlaps another
+  entry without rebuilding.
+- `patch-function` / `asm` resolve both numeric (`L27:`) and named labels and
+  allocate a detached body copy when the target function shares deduplicated
+  bytecode with another function (`hermesc -O`).
+- `inject-stub` relocates exception handlers and `switch` jump tables (or fails
+  cleanly with an error if a resize cannot safely relocate them).
+- Unsupported versions (outside 40–99) and out-of-range HASM operands are
+  rejected with an error instead of silently truncating.
 
 #### Why modern output cannot be verified inside the Rust tool
 

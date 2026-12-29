@@ -143,25 +143,19 @@ pub(super) struct ClosureUsageInfo {
 }
 
 // Check if a variable name is a generic closure name (`closure_N`,
-// `closure_{level}_{slot}`, or short `cN` from constant-initialised env slots).
+// `closure_{level}_{slot}`, or short `cN` from constant-initialised env slots),
+// `v2` and so on included when several slots would share one.
 pub(super) fn is_closure_name(name: &str) -> bool {
-    if let Some(suffix) = name.strip_prefix("closure_") {
-        return is_closure_numeric_suffix(suffix);
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let base = match name.rsplit_once('v') {
+        Some((base, variant)) if is_number(variant) => base,
+        _ => name,
+    };
+    if let Some(position) = base.strip_prefix("closure_") {
+        return position.split('_').all(is_number);
     }
-    if let Some(suffix) = name.strip_prefix('c') {
-        return !suffix.is_empty()
-            && suffix.len() <= 6
-            && suffix.chars().all(|c| c.is_ascii_digit());
-    }
-    false
-}
-
-fn is_closure_numeric_suffix(rest: &str) -> bool {
-    if rest.is_empty() {
-        return false;
-    }
-    rest.split('_')
-        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    base.strip_prefix('c')
+        .is_some_and(|slot| slot.len() <= 6 && is_number(slot))
 }
 
 // A unique, usable object-key this capture was stored under. Ground truth:

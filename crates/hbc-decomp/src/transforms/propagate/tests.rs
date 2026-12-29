@@ -175,3 +175,97 @@ fn test_param_copy_chain_resolves_across_blocks() {
         "a param copy chain must resolve to the parameter in a later block"
     );
 }
+
+fn global(name: &str) -> Expression {
+    Expression::member(Expression::Value(Value::Global), name)
+}
+
+fn propagated(statements: Vec<Statement>, result: Expression) -> CFG {
+    let mut builder = CFGBuilder::new();
+    for s in statements {
+        builder.emit(s);
+    }
+    builder.emit_return(Some(result));
+    let mut cfg = builder.finish();
+    propagate(&mut cfg, &PropagationConfig::new());
+    cfg
+}
+
+#[test]
+fn a_global_read_is_not_repeated_after_a_call() {
+    // r1 = globalThis.n; r2 = r3(); return r1
+    let call = Expression::call(Expression::register(3), vec![]);
+    let cfg = propagated(
+        vec![
+            Statement::assign_reg(1, global("n")),
+            Statement::assign_reg(2, call.clone()),
+        ],
+        Expression::register(1),
+    );
+    assert_eq!(
+        cfg.entry_block().terminator,
+        crate::ir::Terminator::Return(Some(Expression::register(1)))
+    );
+    // Nothing reassigns `Object`, so that one still goes through.
+    let cfg = propagated(
+        vec![
+            Statement::assign_reg(1, global("Object")),
+            Statement::assign_reg(2, call),
+        ],
+        Expression::register(1),
+    );
+    assert_eq!(
+        cfg.entry_block().terminator,
+        crate::ir::Terminator::Return(Some(global("Object")))
+    );
+}
+
+#[test]
+fn a_captured_variable_read_is_not_repeated_after_it_is_written() {
+    // r1 = c; c = 5; return r1
+    let captured = Binding::ClosureVar { level: 0, slot: 0 };
+    let cfg = propagated(
+        vec![
+            Statement::assign_reg(1, Expression::Value(Value::Binding(captured.clone()))),
+            Statement::Assign {
+                target: AssignTarget::Binding(captured),
+                value: Expression::constant(Constant::Integer(5)),
+            },
+        ],
+        Expression::register(1),
+    );
+    assert_eq!(
+        cfg.entry_block().terminator,
+        crate::ir::Terminator::Return(Some(Expression::register(1)))
+    );
+}
+
+#[test]
+fn the_receiver_of_a_method_call_is_kept_across_its_arguments() {
+    // r1 = globalThis.foo; r2 = r1.bar; r3 = r4(); r5 = r2.call(r1, r3)
+    let cfg = propagated(
+        vec![
+            Statement::assign_reg(1, global("foo")),
+            Statement::assign_reg(2, Expression::member(Expression::register(1), "bar")),
+            Statement::assign_reg(3, Expression::call(Expression::register(4), vec![])),
+            Statement::assign_reg(
+                5,
+                Expression::call(
+                    Expression::register(2),
+                    vec![Expression::register(1), Expression::register(3)],
+                ),
+            ),
+        ],
+        Expression::register(5),
+    );
+    assert_eq!(
+        cfg.entry_block().statements[3],
+        Statement::assign_reg(
+            5,
+            Expression::call(
+                Expression::register(2),
+                vec![global("foo"), Expression::register(3)],
+            ),
+        )
+    );
+}

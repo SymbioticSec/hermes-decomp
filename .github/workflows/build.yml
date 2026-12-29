@@ -72,14 +72,16 @@ jobs:
           mkdir -p dist
           cp target/release/hermes-decomp dist/
           cp target/release/hermes-mcp dist/
+          (cd dist && (sha256sum hermes-decomp hermes-mcp || shasum -a 256 hermes-decomp hermes-mcp) > SHA256SUMS)
 
       - name: Collect binaries (Windows)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cp target/release/hermes-decomp.exe dist/
-          cp target/release/hermes-mcp.exe dist/
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/hermes-decomp.exe dist/
+          Copy-Item target/release/hermes-mcp.exe dist/
+          Get-FileHash dist/hermes-decomp.exe, dist/hermes-mcp.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } | Out-File -Encoding ascii dist/SHA256SUMS
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4

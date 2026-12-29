@@ -72,6 +72,8 @@ fn insert_declarations_impl(
     outer_names: &HashSet<String>,
     own_slots: &HashSet<String>,
 ) {
+    drop_class_placeholders(stmts);
+
     // Phase 1: Count total writes per variable across the entire function body
     let mut write_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut let_declared: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -153,25 +155,31 @@ fn insert_declarations_impl(
         let written = write_count.get(name).copied().unwrap_or(0) > 0;
         if written
             && !skip_decl(name)
-            && !is_env_slot_name(name)
+            && (!is_env_slot_name(name) || own_slots.contains(name))
             && !name.starts_with("outer")
             && is_valid_js_identifier(name)
         {
             hoist.push(name.clone());
         }
     }
-    // An own slot no statement of this body binds: a captured variable
-    // initialised only by the closures that share it.
-    let mut written_here: HashSet<String> = write_count.keys().cloned().collect();
-    written_here.extend(let_declared.iter().cloned());
+    // An own slot that no statement at the top of this body binds before it is
+    // read: a captured variable initialised only by the closures that share it, or
+    // in a branch the closures cannot see into.
+    let bound_at_top = |name: &str| {
+        stmts.iter().any(|stmt| match stmt {
+            Statement::Assign {
+                target: AssignTarget::Binding(Binding::Variable(n)),
+                ..
+            } => n == name,
+            _ => false,
+        })
+    };
     for name in own_slots {
         // The body already went through `rename_reserved_words`: a slot named
         // `var` is read as `_var` there, so the declaration takes that form.
         let name = crate::util::sanitize_identifier(name);
-        if !written_here.contains(&name)
+        if (!bound_at_top(&name) || free_closures.contains(&name))
             && !skip_decl(&name)
-            && !free_closures.contains(&name)
-            && !hoist.contains(&name)
             && is_valid_js_identifier(&name)
         {
             hoist.push(name);
@@ -216,6 +224,42 @@ fn insert_declarations_impl(
             declared: &mut declared,
         },
     );
+}
+
+// A captured class is stored `undefined` in its slot before it is created, and a
+// global one is declared first (`A = undefined; class A {}`). The class is what
+// binds the name: keeping the other statement turned it into a `let A;` in the
+// same scope, which does not parse.
+fn drop_class_placeholders(stmts: &mut Vec<Statement>) {
+    let mut classes: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let Statement::Class { name, .. } = stmt {
+            classes.entry(name.clone()).or_insert(i);
+        }
+    }
+    if !classes.is_empty() {
+        let mut i = 0;
+        stmts.retain(|stmt| {
+            let placeholder = match stmt {
+                Statement::Assign {
+                    target: AssignTarget::Binding(Binding::Variable(name)),
+                    value,
+                }
+                | Statement::Let { name, value, .. } => {
+                    crate::ir::is_undefined_expr(value) && classes.get(name).is_some_and(|c| i < *c)
+                }
+                _ => false,
+            };
+            i += 1;
+            !placeholder
+        });
+    }
+    for stmt in stmts.iter_mut() {
+        crate::ir::map_nested_bodies_mut(stmt, |mut body| {
+            drop_class_placeholders(&mut body);
+            body
+        });
+    }
 }
 
 struct DeclSkip<'a> {
@@ -295,13 +339,16 @@ fn declaration_names(stmts: &[Statement]) -> HashSet<String> {
 }
 
 fn is_env_slot_name(name: &str) -> bool {
-    // closure_0, closure_1_2, c0, c12 — Hermes env / counter bindings
-    if let Some(rest) = name.strip_prefix("closure_") {
-        return !rest.is_empty()
-            && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
-            && rest.chars().any(|c| c.is_ascii_digit());
+    // closure_0, closure_1_2, closure_0v2, c0, c12 — Hermes env / counter bindings
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let base = match name.rsplit_once('v') {
+        Some((base, variant)) if is_number(variant) => base,
+        _ => name,
+    };
+    match base.strip_prefix("closure_") {
+        Some(position) => position.split('_').all(is_number),
+        None => base.strip_prefix('c').is_some_and(is_number),
     }
-    name.len() >= 2 && name.starts_with('c') && name[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 fn insert_decls_in_block(
@@ -407,21 +454,32 @@ fn insert_decls_in_block(
                 else_body,
                 ..
             } => {
+                // `let`/`const` declarations are block-scoped in JS, so sibling
+                // branches must not share newly-declared names (otherwise an
+                // assignment in `else` drops its `let` and throws ReferenceError).
+                let mut then_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     then_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut then_skip,
                 );
+                let mut else_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     else_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut else_skip,
                 );
             }
             Statement::While { body, .. }
@@ -429,16 +487,31 @@ fn insert_decls_in_block(
             | Statement::For { body, .. }
             | Statement::ForIn { body, .. }
             | Statement::ForOf { body, .. } => {
-                insert_decls_in_block(body, write_count, let_declared, params, free_closures, skip);
+                let mut loop_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
+                insert_decls_in_block(
+                    body,
+                    write_count,
+                    let_declared,
+                    params,
+                    free_closures,
+                    &mut loop_skip,
+                );
             }
             Statement::Block(inner) => {
+                let mut block_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     inner,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut block_skip,
                 );
             }
             Statement::TryCatch {
@@ -447,29 +520,41 @@ fn insert_decls_in_block(
                 finally_body,
                 ..
             } => {
+                let mut try_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     try_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut try_skip,
                 );
+                let mut catch_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     catch_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut catch_skip,
                 );
+                let mut finally_skip = DeclSkip {
+                    declared: &mut skip.declared.clone(),
+                    outer_names: skip.outer_names,
+                };
                 insert_decls_in_block(
                     finally_body,
                     write_count,
                     let_declared,
                     params,
                     free_closures,
-                    skip,
+                    &mut finally_skip,
                 );
             }
             Statement::Switch { cases, default, .. } => {

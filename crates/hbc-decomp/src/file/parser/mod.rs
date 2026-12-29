@@ -3,6 +3,7 @@ use crate::file::{BytecodeFile, Instruction, LiteralValue, ShapeTableEntry, Stri
 use crate::format::{FunctionHeaderLayout, HeaderLayout};
 use crate::opcode::BytecodeFormat;
 
+pub mod budget;
 pub mod buffer;
 pub mod function;
 pub mod header;

@@ -10,20 +10,22 @@ pub use batch::{
     analyze_module, decompile_all_v2_with_closures, decompile_all_v2_with_closures_cached,
     decompile_filtered_v2, decompile_filtered_v2_cached, ModuleFilter,
 };
-pub use cache::{default_cache_path, CACHE_VERSION};
+pub use cache::{cache_path_for, content_hash, default_cache_path, CACHE_VERSION};
 pub use context::PipelineContext;
 pub use decompiler::Decompiler;
-pub use ir_gen::{build_closure_context_from_file, generate_ir};
+pub use ir_gen::build_closure_context_from_file;
 pub use progress::{
     is_enabled as progress_enabled, set_enabled as set_progress_enabled, status as progress_status,
 };
 
 use crate::analysis::ClosureContext;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::file::BytecodeFile;
+use crate::ir::Statement;
 use crate::opcode::BytecodeFormat;
 use crate::transforms::{Codegen, CodegenOptions};
 use crate::util::is_valid_identifier;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
@@ -76,6 +78,71 @@ impl DecompileOptionsV2 {
             cascade: None,
         }
     }
+}
+
+// How many functions can be generated inside one another. Class recovery
+// generates the body of every method while it generates the function that holds
+// the class; real code nests classes a few levels at most.
+const MAX_NESTED_GENERATION: usize = 32;
+
+thread_local! {
+    // The functions this thread is generating, outermost first, as
+    // (address of the file, function id).
+    static GENERATING: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+// Marks a function as being generated for as long as it lives.
+struct GenerationGuard;
+
+impl GenerationGuard {
+    // `None` when the function is already being generated further up the stack, or
+    // when the nesting is too deep.
+    fn enter(file: &BytecodeFile, function_id: u32) -> Option<Self> {
+        let key = (std::ptr::from_ref(file) as usize, function_id);
+        GENERATING.with_borrow_mut(|active| {
+            if active.len() >= MAX_NESTED_GENERATION || active.contains(&key) {
+                return None;
+            }
+            active.push(key);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        GENERATING.with_borrow_mut(|active| {
+            active.pop();
+        });
+    }
+}
+
+// Generate the IR of one function.
+//
+// A function whose class has that same function as a method (function 0 creating
+// a closure of function 0) would generate itself forever. The inner request
+// fails instead, and the method is left without a body.
+pub fn generate_ir(
+    file: &BytecodeFile,
+    format: &BytecodeFormat,
+    function_id: u32,
+    options: &DecompileOptionsV2,
+    closure_ctx: Option<&ClosureContext>,
+    perform_resolve: bool,
+) -> Result<Vec<Statement>> {
+    let Some(_guard) = GenerationGuard::enter(file, function_id) else {
+        return Err(Error::Parse(format!(
+            "function {function_id} contains itself or is nested too deeply"
+        )));
+    };
+    ir_gen::generate_ir(
+        file,
+        format,
+        function_id,
+        options,
+        closure_ctx,
+        perform_resolve,
+    )
 }
 
 pub fn decompile_function_v2(
@@ -263,6 +330,9 @@ fn get_function_name(file: &BytecodeFile, function_id: u32) -> String {
 // conventional position, `item`/`index` for `.map`, `acc`/`item`/`index` for
 // `.reduce`) and rendering those extras would invent parameters, changing the
 // function's arity.
+//
+// The header accessor bounds the count (`MAX_PARAM_COUNT`), so a signature built
+// from it is bounded too.
 pub(crate) fn user_param_count(file: &BytecodeFile, function_id: u32) -> usize {
     file.function_headers
         .get(function_id as usize)
@@ -372,6 +442,75 @@ fn build_function_name_index(file: &BytecodeFile) -> crate::analysis::FunctionNa
     }
 
     index
+}
+
+#[cfg(test)]
+mod hostile_file_tests {
+    use super::*;
+    use crate::format::{FunctionHeader, MAX_PARAM_COUNT};
+
+    // Global code whose class has the global function itself as a method.
+    const SELF_METHOD_CLASS: &[u8] = include_bytes!("testdata/self_method_class_v99.bin");
+    // Runs normally in the VM; one byte makes a header claim billions of parameters.
+    const HUGE_PARAM_COUNT: &[u8] = include_bytes!("testdata/huge_param_count_v98.bin");
+
+    fn decompile(bytes: &'static [u8]) -> String {
+        crate::run_with_large_stack(move || {
+            let decompiler = Decompiler::new(bytes).expect("fixture parses");
+            decompiler
+                .decompile_all(&DecompileOptionsV2::optimized())
+                .expect("fixture decompiles")
+        })
+    }
+
+    #[test]
+    fn a_class_whose_method_is_the_enclosing_function_terminates() {
+        assert!(!decompile(SELF_METHOD_CLASS).is_empty());
+    }
+
+    #[test]
+    fn a_huge_parameter_count_is_bounded() {
+        let file = BytecodeFile::parse_auto(HUGE_PARAM_COUNT).expect("fixture parses");
+        let huge = file
+            .function_headers
+            .iter()
+            .position(|h| h.raw_param_count() > MAX_PARAM_COUNT)
+            .expect("one function claims too many parameters") as u32;
+        let params = get_function_params(&file, huge);
+        assert_eq!(params.len(), MAX_PARAM_COUNT as usize - 1);
+        assert!(decompile(HUGE_PARAM_COUNT).len() < 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_generation_guard_refuses_re_entry_only_while_held() {
+        let file = BytecodeFile::parse_auto(HUGE_PARAM_COUNT).unwrap();
+        let other = file.clone();
+        let outer = GenerationGuard::enter(&file, 1).expect("free");
+        assert!(GenerationGuard::enter(&file, 1).is_none());
+        assert!(GenerationGuard::enter(&other, 1).is_some());
+        assert!(GenerationGuard::enter(&file, 2).is_some());
+        drop(outer);
+        assert!(GenerationGuard::enter(&file, 1).is_some());
+
+        let held: Vec<_> = (0..MAX_NESTED_GENERATION as u32)
+            .map(|id| GenerationGuard::enter(&file, id).expect("within the limit"))
+            .collect();
+        assert!(GenerationGuard::enter(&file, u32::MAX).is_none());
+        drop(held);
+    }
+
+    #[test]
+    fn headers_of_every_layout_go_through_the_bounded_accessor() {
+        let mut file = BytecodeFile::parse_auto(HUGE_PARAM_COUNT).unwrap();
+        for header in &mut file.function_headers {
+            if let FunctionHeader::Modern(h) = header {
+                h.param_count = u32::MAX;
+            }
+        }
+        for id in 0..file.function_headers.len() as u32 {
+            assert!(user_param_count(&file, id) < MAX_PARAM_COUNT as usize);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,20 @@
-use super::recovery::recover_structure;
+use super::conditions::not;
+use super::recovery::{recover_structure, recover_structure_inner, recover_try};
 use super::{RecoveryCtx, Structure};
 use crate::analysis::loops::LoopInfo;
-use crate::ir::{BlockId, Expression, Terminator};
+use crate::ir::{BlockId, CfgExceptionHandler, Expression, Terminator};
+
+// The code after a loop. A path that is already placed elsewhere is still
+// looked at: it may leave an outer loop from here.
+fn after_loop(
+    ctx: &mut RecoveryCtx<'_>,
+    loop_info: &LoopInfo,
+    loop_stack: &[&LoopInfo],
+) -> Option<Structure> {
+    let exit = loop_info.exit?;
+    (!ctx.keep_machine_shape || !ctx.visited.contains(&exit))
+        .then(|| recover_structure(ctx, exit, loop_stack))
+}
 
 pub(super) fn recover_loop(
     ctx: &mut RecoveryCtx<'_>,
@@ -9,6 +22,7 @@ pub(super) fn recover_loop(
     loop_stack: &[&LoopInfo],
 ) -> Structure {
     ctx.visited.insert(loop_info.header);
+    ctx.placed.insert(loop_info.header);
 
     let header = match ctx.cfg.get(loop_info.header) {
         Some(b) => b,
@@ -68,8 +82,11 @@ pub(super) fn recover_loop(
             // Single-block do-while: the header branches back to itself, so its
             // own statements ARE the loop body. Emit `do { header } while(cond)`
             // instead of hoisting the body out and leaving the loop empty (which
-            // silently dropped counting loops).
-            if true_target == loop_info.header || false_target == loop_info.header {
+            // silently dropped counting loops). A `continue` compiles to the
+            // same branch in a loop of several blocks, which is not this.
+            if (true_target == loop_info.header || false_target == loop_info.header)
+                && (loop_info.body.len() == 1 || ctx.keep_machine_shape)
+            {
                 let loops_on_true = true_target == loop_info.header;
                 let exit_target = if loops_on_true {
                     false_target
@@ -85,38 +102,87 @@ pub(super) fn recover_loop(
                     body: Box::new(Structure::Block(loop_info.header, header_stmts)),
                     condition: cond,
                 }];
-                if !ctx.visited.contains(&exit_target) {
+                if !ctx.keep_machine_shape || !ctx.visited.contains(&exit_target) {
                     parts.push(recover_structure(ctx, exit_target, loop_stack));
                 }
                 return Structure::Sequence(parts);
             }
 
-            if true_in_loop && !false_in_loop {
-                let body = recover_structure(ctx, true_target, &new_stack);
-                let mut parts = vec![Structure::Block(loop_info.header, header_stmts)];
-                parts.push(make_loop(body, condition));
-
-                if let Some(exit) = loop_info.exit {
-                    if !ctx.visited.contains(&exit) {
-                        let after = recover_structure(ctx, exit, loop_stack);
-                        parts.push(after);
-                    }
-                }
-                Structure::Sequence(parts)
-            } else if false_in_loop && !true_in_loop {
-                let body = recover_structure(ctx, false_target, &new_stack);
-                let mut parts = vec![Structure::Block(loop_info.header, header_stmts)];
-                parts.push(make_loop(
+            // The header leaves the loop, but not to the loop's exit: the
+            // exit is elsewhere (another way out is the common one) and this
+            // edge goes to code of its own, typically a `throw`. That code
+            // runs from inside the loop: `while (true) { if (!c) { .. } .. }`.
+            // Emitting `while (c)` dropped it, as nothing else reaches it.
+            let out_target = match (true_in_loop, false_in_loop) {
+                (true, false) => Some(false_target),
+                (false, true) => Some(true_target),
+                _ => None,
+            };
+            if let Some(out) = out_target.filter(|&o| {
+                loop_info.exit.is_some_and(|e| e != o)
+                    && (!ctx.keep_machine_shape || !ctx.visited.contains(&o))
+            }) {
+                let (into, leave_cond) = if out == false_target {
+                    (
+                        true_target,
+                        Expression::unary(crate::ir::UnaryOp::Not, condition),
+                    )
+                } else {
+                    (false_target, condition)
+                };
+                let leave = recover_structure(ctx, out, &new_stack);
+                let rest = recover_structure(ctx, into, &new_stack);
+                let body = Structure::Sequence(vec![
+                    Structure::Block(loop_info.header, header_stmts),
+                    Structure::If {
+                        condition: leave_cond,
+                        then_: Box::new(leave),
+                        else_: Box::new(Structure::Block(loop_info.header, vec![])),
+                    },
+                    rest,
+                ]);
+                let mut parts = vec![make_loop(
                     body,
-                    Expression::unary(crate::ir::UnaryOp::Not, condition),
-                ));
+                    Expression::constant(crate::ir::Constant::Bool(true)),
+                )];
+                parts.extend(after_loop(ctx, loop_info, loop_stack));
+                return Structure::Sequence(parts);
+            }
 
-                if let Some(exit) = loop_info.exit {
-                    if !ctx.visited.contains(&exit) {
-                        let after = recover_structure(ctx, exit, loop_stack);
-                        parts.push(after);
-                    }
-                }
+            if true_in_loop != false_in_loop {
+                let (into, condition) = if true_in_loop {
+                    (true_target, condition)
+                } else {
+                    (false_target, not(condition))
+                };
+                // The header runs before every test. What it computes goes into
+                // the `while` condition; a header that does more stays in the
+                // body, in front of an `if (..) break`.
+                let test = if ctx.keep_machine_shape {
+                    Some((header_stmts.clone(), condition.clone()))
+                } else {
+                    ctx.conditions.loop_test(&header_stmts, &condition)
+                };
+                let body = recover_structure(ctx, into, &new_stack);
+                let (ahead, condition, body) = match test {
+                    Some((ahead, condition)) => (ahead, condition, body),
+                    None => (
+                        vec![],
+                        Expression::constant(crate::ir::Constant::Bool(true)),
+                        Structure::Sequence(vec![
+                            Structure::Block(loop_info.header, header_stmts),
+                            Structure::If {
+                                condition: not(condition),
+                                then_: Box::new(Structure::Break(None)),
+                                else_: Box::new(Structure::Block(loop_info.header, vec![])),
+                            },
+                            body,
+                        ]),
+                    ),
+                };
+                let mut parts = vec![Structure::Block(loop_info.header, ahead)];
+                parts.push(make_loop(body, condition));
+                parts.extend(after_loop(ctx, loop_info, loop_stack));
                 Structure::Sequence(parts)
             } else {
                 // The header's branch stays inside the loop on both sides, so
@@ -133,13 +199,21 @@ pub(super) fn recover_loop(
                     loop_info.header,
                     true_target,
                     false_target,
-                ) {
+                )
+                // Arms that meet at the loop's own exit or header each end in
+                // their `break` or `continue`.
+                .filter(|&m| {
+                    ctx.keep_machine_shape
+                        || (loop_info.exit != Some(m) && !ctx.visited.contains(&m))
+                }) {
                     let merge_was_visited = ctx.visited.contains(&merge);
-                    ctx.visited.insert(merge);
+                    if !merge_was_visited {
+                        ctx.fence(merge, new_stack.len());
+                    }
                     let then_ = recover_structure(ctx, true_target, &new_stack);
                     let else_ = recover_structure(ctx, false_target, &new_stack);
                     if !merge_was_visited {
-                        ctx.visited.remove(&merge);
+                        ctx.unfence();
                     }
                     Structure::Sequence(vec![
                         header_block,
@@ -166,31 +240,83 @@ pub(super) fn recover_loop(
                     body,
                     Expression::constant(crate::ir::Constant::Bool(true)),
                 )];
-                if let Some(exit) = loop_info.exit {
-                    if !ctx.visited.contains(&exit) {
-                        parts.push(recover_structure(ctx, exit, loop_stack));
-                    }
-                }
+                parts.extend(after_loop(ctx, loop_info, loop_stack));
                 Structure::Sequence(parts)
             }
         }
         Terminator::Jump(target) => {
             let target = *target;
             if loop_info.body.contains(&target) {
+                // The header runs on every iteration, so its statements belong
+                // inside the loop. A header that ends in a plain jump comes from
+                // a block split, e.g. a `try` that opens the loop body: hoisting
+                // it ran the per-iteration copy (`i2 = i`) only once.
                 let body = recover_structure(ctx, target, &new_stack);
-                let mut parts = vec![Structure::Block(loop_info.header, header_stmts)];
+                let body = Structure::Sequence(vec![
+                    Structure::Block(loop_info.header, header_stmts),
+                    body,
+                ]);
+                let mut parts = Vec::new();
                 parts.push(make_loop(
                     body,
                     Expression::constant(crate::ir::Constant::Bool(true)),
                 ));
+                // The code after the loop, as the branch-header case does. It
+                // was dropped here, so a loop entered by a plain jump lost
+                // everything after its exit (often the function's `return`).
+                parts.extend(after_loop(ctx, loop_info, loop_stack));
                 Structure::Sequence(parts)
             } else {
                 let next = recover_structure(ctx, target, loop_stack);
                 Structure::Sequence(vec![Structure::Block(loop_info.header, header_stmts), next])
             }
         }
-        _ => Structure::Block(loop_info.header, header_stmts),
+        _ => {
+            // Any other header terminator, in practice a `switch` (React's
+            // `while (fiber !== null) { switch (fiber.tag) { .. } .. }`, after
+            // the loop test is rotated to the bottom). The header is an
+            // ordinary block of the body: walk it as such, with the loop not
+            // started again, inside `while (true)`. The exits come out as
+            // `break` and the back edges as `continue`. Returning the header
+            // block alone dropped the switch and the whole loop body.
+            drop(header_stmts);
+            ctx.visited.remove(&loop_info.header);
+            let saved = ctx.plain_header.replace(loop_info.header);
+            let body = recover_structure_inner(ctx, loop_info.header, &new_stack);
+            ctx.plain_header = saved;
+            let mut parts = vec![make_loop(
+                body,
+                Expression::constant(crate::ir::Constant::Bool(true)),
+            )];
+            parts.extend(after_loop(ctx, loop_info, loop_stack));
+            Structure::Sequence(parts)
+        }
     }
+}
+
+// A loop whose header block also starts a `try` protecting part of the body:
+// `while (true) { try { header; ... } catch { ... } }`. The header's own exit
+// test is recovered inside the try as an ordinary `if (..) break`.
+pub(super) fn recover_loop_with_try(
+    ctx: &mut RecoveryCtx<'_>,
+    loop_info: &LoopInfo,
+    handlers: &[&CfgExceptionHandler],
+    loop_stack: &[&LoopInfo],
+) -> Structure {
+    let mut new_stack = loop_stack.to_vec();
+    new_stack.push(loop_info);
+    let saved = ctx.plain_header.replace(loop_info.header);
+    let body = recover_try(ctx, loop_info.header, handlers, &new_stack);
+    ctx.plain_header = saved;
+    let mut parts = vec![Structure::Label(
+        format!("label{}", loop_stack.len()),
+        Box::new(Structure::While {
+            condition: Expression::constant(crate::ir::Constant::Bool(true)),
+            body: Box::new(body),
+        }),
+    )];
+    parts.extend(after_loop(ctx, loop_info, loop_stack));
+    Structure::Sequence(parts)
 }
 
 pub(super) fn split_update_from_body(

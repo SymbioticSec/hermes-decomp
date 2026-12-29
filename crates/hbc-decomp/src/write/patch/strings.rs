@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::file::BytecodeFile;
 use crate::opcode::BytecodeFormat;
 
-use crate::write::serialize::{finalize_raw_image, section_offset};
+use crate::write::serialize::{commit_image, finalize_raw_image, section_offset};
 
 use super::PatchOptions;
 
@@ -274,8 +274,7 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
             // pure ASCII, and as UTF-16 for anything with a non-ASCII character.
             // Choose from the new value's own characters, not the old flag: a plain
             // ASCII string patched to hold `é` or `€` must switch to UTF-16.
-            let needs_utf16 = new_value.bytes().any(|b| b > 0x7f);
-            if needs_utf16 {
+            if !new_value.is_ascii() {
                 // UTF-16LE; length is in code units.
                 let units: Vec<u16> = new_value.encode_utf16().collect();
                 let mut b = Vec::with_capacity(units.len() * 2);
@@ -303,9 +302,11 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
                 loc.is_utf16,
             )
         };
+        if is_utf16 && !new_storage.len().is_multiple_of(2) {
+            new_storage.push(0);
+        }
         let off = new_storage.len() as u32;
         new_storage.extend_from_slice(&bytes);
-        let _ = i;
         if off >= 0x80_0000 || len_field >= 0xff {
             // Overflowed: real offset + length go in the overflow table; the small
             // entry stores the overflow index and length 0xff.
@@ -355,7 +356,8 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
         } else {
             legacy_debug_info_offset_pos(&file.header)
         };
-        let shifted = (file.header.debug_info_offset as i64 + delta) as u32;
+        let shifted = u32::try_from(i64::from(file.header.debug_info_offset) + delta)
+            .map_err(|_| Error::Write("debug info offset out of range".into()))?;
         if dpos + 4 <= rebuilt.len() {
             rebuilt[dpos..dpos + 4].copy_from_slice(&shifted.to_le_bytes());
         }
@@ -398,16 +400,7 @@ fn patch_string_resize(file: &mut BytecodeFile, id: u32, new_value: &str) -> Res
     // An identifier's precomputed hash depends on its text, so refresh it.
     update_identifier_hash(file, &mut rebuilt, id, new_value)?;
 
-    // Keep the decoded model consistent.
-    if let Some(s) = file.strings.get_mut(id as usize) {
-        s.value = new_value.to_string();
-    }
-    file.header.overflow_string_count = overflow_count;
-    file.header.string_storage_size = storage_size;
-
-    let out = finalize_raw_image(rebuilt)?;
-    file.raw_bytes = Some(out.clone());
-    Ok(out)
+    commit_image(file, rebuilt)
 }
 
 // Relocate an overflowed function whose real fields live in an out-of-line large
@@ -430,7 +423,8 @@ fn relocate_overflowed_header(
     } else {
         hw::shift_legacy_large_pointer(&mut rebuilt[slot..slot + 16], delta)?;
     }
-    let lh = (large_ptr as i64 + delta) as usize;
+    let lh = usize::try_from(i64::from(large_ptr) + delta)
+        .map_err(|_| Error::Write("large header out of range".into()))?;
     // The body offset is the first u32 of both large header layouts.
     hw::shift_u32_at(rebuilt, lh, delta)?;
     // Legacy large headers store info_offset at +16; modern computes it (nothing
@@ -469,7 +463,10 @@ pub fn patch_string_by_id(
     }
     let (abs_off, old_len) = locate_string_bytes(file, id)?;
     let new_bytes = new_value.as_bytes();
-    if new_bytes.len() != old_len {
+    // This entry holds one byte per character. Text beyond ASCII has to become
+    // UTF-16 whatever its length: UTF-8 bytes copied in here would be read back as
+    // one character each.
+    if new_bytes.len() != old_len || !new_value.is_ascii() {
         return patch_string_resize(file, id, new_value);
     }
     // Overlap guard: any other UTF-8 entry whose [start,end) intersects ours.
@@ -540,6 +537,51 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/react-native/v96/expressions/generator/bytecode.hbc"
     );
+
+    // As many UTF-8 bytes as the ASCII text it replaces, which must not make it
+    // look like an in-place edit.
+    #[test]
+    fn non_ascii_text_of_the_same_byte_length_becomes_utf16() {
+        use crate::write::testdata::{self, code, open};
+        for bytes in testdata::all() {
+            let (original, format) = open(&bytes);
+            let id = original
+                .strings
+                .iter()
+                .position(|s| !s.is_utf16 && s.value.len() >= 2 && s.value.len().is_multiple_of(2))
+                .expect("an ASCII string of even length");
+            let new = "\u{e9}".repeat(original.strings[id].value.len() / 2);
+            assert_eq!(new.len(), original.strings[id].value.len());
+
+            let mut file = original.clone();
+            let out = patch_string_by_id(
+                &mut file,
+                &format,
+                id as u32,
+                &new,
+                &PatchOptions::default(),
+            )
+            .unwrap();
+            assert!(verify_footer(&out));
+            let (re, _) = open(&out);
+            assert!(re.strings[id].is_utf16);
+            assert_eq!(re.strings[id].value, new);
+            for (other, string) in original.strings.iter().enumerate() {
+                if other != id {
+                    assert_eq!(re.strings[other].value, string.value);
+                }
+            }
+            for f in 0..original.header.function_count {
+                assert_eq!(
+                    code(&re, &format, f).len(),
+                    code(&original, &format, f).len()
+                );
+            }
+            // The model follows the image, so another edit can build on it.
+            assert_eq!(file.instruction_offset, re.instruction_offset);
+            assert!(file.strings[id].is_utf16);
+        }
+    }
 
     #[test]
     fn patch_string_same_length_v96() {

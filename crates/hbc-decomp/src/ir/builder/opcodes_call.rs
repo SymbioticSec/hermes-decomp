@@ -102,7 +102,11 @@ pub fn handle_call(inst: &Instruction, frame_size: u32, version: u32) -> Option<
 pub fn handle_construct(inst: &Instruction, frame_size: u32, version: u32) -> Option<Statement> {
     let dst = get_reg(&inst.operands, 0)?;
     let callee = reg_expr(&inst.operands, 1)?;
-    let arg_count = inst.operands.get(2)?.value.as_u32()? as usize;
+    let is_with_new_target = inst.operands.len() > 3;
+    // `Construct` has `(dst, callee, argc)`; `CallWithNewTarget` has
+    // `(dst, callee, new_target, argc)`.
+    let argc_idx = if is_with_new_target { 3 } else { 2 };
+    let arg_count = inst.operands.get(argc_idx)?.value.as_u32()? as usize;
 
     // Argument registers are implied by the Hermes frame layout. arg[0] is the
     // construct's `this` (the freshly-created object), which is not a source-level
@@ -116,6 +120,27 @@ pub fn handle_construct(inst: &Instruction, frame_size: u32, version: u32) -> Op
     let mut arguments = resolve_implicit_args_from(arg_count, frame_size, this_from_top);
     if !arguments.is_empty() {
         arguments.remove(0);
+    }
+
+    if is_with_new_target {
+        if let Some(new_target) = reg_expr(&inst.operands, 2) {
+            return Some(Statement::Assign {
+                target: AssignTarget::Binding(Binding::Register(dst)),
+                value: Expression::call(
+                    Expression::member(
+                        Expression::member(Expression::Value(Value::Global), "Reflect"),
+                        "construct",
+                    ),
+                    vec![
+                        callee,
+                        Expression::Array {
+                            elements: arguments.into_iter().map(Some).collect(),
+                        },
+                        new_target,
+                    ],
+                ),
+            });
+        }
     }
 
     Some(Statement::Assign {
@@ -255,15 +280,28 @@ pub fn handle_call_builtin(inst: &Instruction, frame_size: u32, version: u32) ->
     // (new) / "HermesBuiltin.silentSetPrototypeOf".
     let table = crate::opcode::builtins_for_version(version);
     let raw = table.get(builtin_idx as usize).map(|s| s.as_str());
-    let suffix_early = raw.and_then(|n| n.rsplit('.').next()).unwrap_or("");
-    // Most builtins are called with a dummy `this` in the first frame slot, and
-    // that slot is not a JavaScript argument. `arraySpread` and `apply` are the
-    // exception: the compiler puts the target array, and the function being
-    // applied, in that slot. Dropping it is why Discord emitted
-    // `arraySpread(source, index)` and `apply(args, undefined)` with the real
-    // receiver gone. Keep the slot for those two.
-    let keep_receiver = matches!(suffix_early, "arraySpread" | "apply");
-    if !keep_receiver && !arguments.is_empty() {
+    let suffix = raw.and_then(|n| n.rsplit('.').next()).unwrap_or("");
+    // Most CallBuiltin calls stay as `Expression::Call`, where the downstream
+    // `strip_hermes_this` pass strips `arguments[0]` (the dummy `this` slot) once,
+    // just like `Call`/`Call1`..`Call4`. Removing `arguments[0]` here as well
+    // caused `strip_hermes_this` to strip the real first argument (turning
+    // `JSON.stringify(x)` into `JSON.stringify()`).
+    //
+    // Only strip the dummy `this` slot here for builtins that are either lowered
+    // directly below (not emitted as a normal builtin call) or explicitly skipped
+    // by `strip_hermes_this` (`Object.assign` / `Object.setPrototypeOf`).
+    // `arraySpread` and `apply` put a real receiver/target in slot 0 and keep it.
+    let strip_here = matches!(
+        suffix,
+        "exponentiationOperator"
+            | "requireFast"
+            | "silentSetPrototypeOf"
+            | "copyDataProperties"
+            | "exportAll"
+            | "throwTypeError"
+            | "throwReferenceError"
+    );
+    if strip_here && !arguments.is_empty() {
         arguments.remove(0);
     }
     let assign = |dst, value| {
@@ -274,7 +312,6 @@ pub fn handle_call_builtin(inst: &Instruction, frame_size: u32, version: u32) ->
     };
 
     // Name-based semantic rewrites (work across versions where the index differs).
-    let suffix = raw.and_then(|n| n.rsplit('.').next()).unwrap_or("");
     match suffix {
         // x ** y
         "exponentiationOperator" if arguments.len() >= 2 => {

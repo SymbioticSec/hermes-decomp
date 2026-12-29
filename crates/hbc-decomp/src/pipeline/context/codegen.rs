@@ -276,6 +276,9 @@ impl PipelineContext {
             output.push_str(&format!(
                 "{async_prefix}function{gen_star} {function_name}({params_str}) {{\n"
             ));
+            if self.starts_strict_code(file, function_id, &params) {
+                output.push_str(super::rendering::STRICT_DIRECTIVE);
+            }
 
             for line in body.lines() {
                 output.push_str("  ");

@@ -92,6 +92,12 @@ impl ClosureContext {
                 }
                 Some(val)
             }
+            // A number says that the slot holds a constant, not what to call it.
+            // Its text must not reach the naming passes, which read a slot's
+            // constant as a name hint.
+            ClosureSlotValue::Constant(text) if text.parse::<f64>().is_ok() => {
+                Some(ClosureSlotValue::Constant(String::new()))
+            }
             _ => Some(val),
         }
     }

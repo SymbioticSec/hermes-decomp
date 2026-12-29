@@ -145,6 +145,26 @@ impl Codegen {
                             return String::new();
                         }
                     }
+                    // Simplify `x = ++x;` / `x = --x;` → `++x;` / `--x;`
+                    if let crate::ir::Expression::Unary {
+                        op: op @ (crate::ir::UnaryOp::Inc | crate::ir::UnaryOp::Dec),
+                        operand,
+                    } = value
+                    {
+                        if matches!(
+                            operand.as_ref(),
+                            crate::ir::Expression::Value(crate::ir::Value::Binding(
+                                Binding::Variable(rhs)
+                            )) if rhs == name
+                        ) {
+                            let sym = if *op == crate::ir::UnaryOp::Inc {
+                                "++"
+                            } else {
+                                "--"
+                            };
+                            return format!("{indent}{sym}{name};\n");
+                        }
+                    }
                 }
                 // Skip module.exports.__esModule and module.exports.default = module.exports
                 if let crate::ir::AssignTarget::Member { object, property } = target {
@@ -211,7 +231,7 @@ impl Codegen {
             Statement::Comment(s) => {
                 // Loop labels are placed by `generate_statements`, on the loop
                 // they belong to; one that reaches here has no loop.
-                if super::loop_label(s).is_some() {
+                if super::jump_label(s).is_some() {
                     return String::new();
                 }
                 format!("{indent}// {s}\n")

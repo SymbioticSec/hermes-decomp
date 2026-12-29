@@ -222,3 +222,230 @@ fn tracked_regression_fixtures_decompile() {
         failures.join("\n  ")
     );
 }
+
+// A value assigned in both arms of an if/else and read after the join is one
+// binding and must keep one name at every site. The `${...}` hole of a
+// template literal was the one site the initializer-based rename skipped, so
+// the read after the join named a binding nothing declared and the output
+// threw `ReferenceError: tmp is not defined`. Source in branch_merge.source.js,
+// compiled with hermesc -O -g0 (HBC v99). The check is on names only, so it
+// holds whatever the opcode table makes of the comparisons; running the
+// output is the round trip corpus's job (expressions/branch_merge.js).
+#[test]
+fn a_value_merged_across_branches_keeps_one_name() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-merge-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let out = tmp.join("branch_merge.js");
+    decompile(&dir.join("branch_merge_v99.hbc"), &out).expect("decompile");
+    let js = std::fs::read_to_string(&out).expect("output");
+
+    // Every identifier read in a template hole is declared somewhere.
+    let declared = |name: &str| {
+        ["let ", "const ", "var "]
+            .iter()
+            .any(|kw| js.contains(&format!("{kw}{name};")) || js.contains(&format!("{kw}{name} =")))
+            || js.contains(&format!("({name},"))
+            || js.contains(&format!(", {name})"))
+    };
+    let mut undeclared = Vec::new();
+    for hole in js.split("${").skip(1) {
+        let name = hole.split('}').next().unwrap_or_default();
+        if is_plain_ident(name) && !declared(name) {
+            undeclared.push(name.to_string());
+        }
+    }
+    assert!(
+        undeclared.is_empty(),
+        "template holes read undeclared names {undeclared:?}:\n{js}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// A single-use value computed before an `if` and read inside it after the
+// arm's first statement (or in the `else` arm) lost its definition: the
+// inliner dropped `v = o.load()` to substitute it, the substitution never
+// reached the read, and the output called `print(tmp)` with `tmp` assigned
+// nowhere. 4.21.1 hit this behind every Hermes `typeof f === "function"`
+// call guard. Source in nested_use.source.js, compiled with hermesc -O -g0
+// (HBC v99); the round trip corpus runs it (expressions/nested_use.js).
+#[test]
+fn a_value_read_deep_in_a_branch_keeps_its_definition() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-nested-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let out = tmp.join("nested_use.js");
+    decompile(&dir.join("nested_use_v99.hbc"), &out).expect("decompile");
+    let js = std::fs::read_to_string(&out).expect("output");
+
+    // `load` is called once in each of `pick` and `other`, never dropped.
+    assert_eq!(
+        js.matches(".load()").count(),
+        2,
+        "each o.load() call must survive:\n{js}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// A constant used once, as the key of a `delete` inside a generator's
+// `while (true)` state loop, lost its definition and kept its name:
+// `delete cfg[str2]` with no `str2` anywhere (a production RN bundle CborCodec dropped
+// `"body"` this way). Source in delete_const_key.source.js (hermesc -O -g0, v99).
+#[test]
+fn a_constant_key_used_inside_a_loop_is_substituted() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-delkey-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let out = tmp.join("delete_const_key.js");
+    decompile(&dir.join("delete_const_key_v99.hbc"), &out).expect("decompile");
+    let js = std::fs::read_to_string(&out).expect("output");
+
+    assert!(
+        js.contains(r#"["body"]"#) && js.contains(r#"["content-type"]"#),
+        "the deleted keys must be the literals:\n{js}"
+    );
+    assert!(
+        !js.contains("[str"),
+        "no undeclared strN key may remain:\n{js}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// for-of compiled with -O came out as `iter = xs[Symbol.iterator](); v =
+// iter.next(); while (iter !== undefined) { ... }`: the step ran once, before the
+// loop, so the loop never advanced (or never ended). A `return;` inside the loop
+// body was dropped as if it ended the function, and HBC 84's `[k, v]` in the loop
+// read a register the destructuring lost. Source in for_of.source.js, compiled
+// with hermesc -O -g0; the round trip test runs both versions under node.
+#[test]
+fn for_of_loops_come_out_as_for_of() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-forof-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    for v in ["v99", "v84"] {
+        let out = tmp.join(format!("for_of_{v}.js"));
+        decompile(&dir.join(format!("for_of_{v}.hbc")), &out).expect("decompile");
+        let js = std::fs::read_to_string(&out).expect("output");
+        assert!(
+            !js.contains("Symbol.iterator") && !js.contains(".next()") && !js.contains(".return()"),
+            "{v}: iterator protocol left in the output:\n{js}"
+        );
+        // getCap, upTo, sumAll, findFirst, firstNeg, redact.
+        assert_eq!(
+            js.matches("for (const ").count(),
+            6,
+            "{v}: six for-of loops:\n{js}"
+        );
+        // firstNeg's early `return;` inside the loop must survive.
+        let first_neg = js.split("function firstNeg").nth(1).expect("firstNeg");
+        let first_neg = first_neg.split("function ").next().unwrap_or_default();
+        assert!(
+            first_neg.contains("return;"),
+            "{v}: return in the loop dropped:\n{js}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn is_plain_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+// Tracked fixtures with a `<name>.expected.txt` next to them (the stdout of
+// `<name>.source.js`) must also round trip: the decompiled output, run under
+// node, prints the same. This catches output that parses but means something
+// else, such as a dropped `catch`. `print` is shimmed to `console.log`, and
+// the top-level function the decompiler emits as `global` is called.
+#[test]
+fn tracked_regression_fixtures_round_trip() {
+    if !node_available() {
+        eprintln!("skipped: node not available");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut cases: Vec<(PathBuf, PathBuf)> = std::fs::read_dir(&dir)
+        .expect("tests/fixtures")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "hbc"))
+        .filter_map(|hbc| {
+            let stem = hbc.file_stem()?.to_string_lossy().into_owned();
+            let name = stem.rsplit_once("_v").map_or(stem.as_str(), |(n, _)| n);
+            let expected = dir.join(format!("{name}.expected.txt"));
+            expected.exists().then_some((hbc, expected))
+        })
+        .collect();
+    cases.sort();
+    assert!(
+        !cases.is_empty(),
+        "no round-trip fixtures under {}",
+        dir.display()
+    );
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let mut failures: Vec<String> = Vec::new();
+    for (hbc, expected) in &cases {
+        let name = hbc.file_name().unwrap().to_string_lossy().into_owned();
+        let out = tmp.join(format!("{name}.js"));
+        if let Err(e) = decompile(hbc, &out) {
+            failures.push(format!("{name}: {e}"));
+            continue;
+        }
+        let js = std::fs::read_to_string(&out).unwrap_or_default();
+        let runner = tmp.join(format!("{name}.rt.js"));
+        let script = format!(
+            "globalThis.print = (...a) => console.log(a.join(\" \"));\n{js}\n\
+             if (typeof global === \"function\") global(globalThis);\n"
+        );
+        std::fs::write(&runner, script).expect("write runner");
+        let output = Command::new("node").arg(&runner).output().expect("node");
+        let got = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        let want = std::fs::read_to_string(expected)
+            .expect("expected output")
+            .replace("\r\n", "\n");
+        if !output.status.success() || got != want {
+            let err = String::from_utf8_lossy(&output.stderr);
+            failures.push(format!(
+                "{name}: printed {got:?}, expected {want:?} {}",
+                err.lines().take(3).collect::<Vec<_>>().join(" | ")
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        failures.is_empty(),
+        "round trip failed:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+// An ES5 class inside an IIFE (TypeScript / Babel loose output, e.g. Amplify's
+// Credentials) is rendered from the first inline pass. The fn-ref walk did not
+// enter class methods, so the class was never re-rendered once its methods'
+// callbacks were filled in and HBC 84 printed `/* body not rendered */` for
+// every callback. Source in class_methods.source.js (hermesc v84 -O -g0); the
+// round trip test runs it under node.
+#[test]
+fn callbacks_in_class_methods_inside_an_iife_are_rendered() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tmp = std::env::temp_dir().join(format!("hermes-e2e-clsm-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let out = tmp.join("class_methods_v84.js");
+    decompile(&dir.join("class_methods_v84.hbc"), &out).expect("decompile");
+    let js = std::fs::read_to_string(&out).expect("output");
+    assert!(
+        !js.contains("body not rendered"),
+        "hole left in a class method:\n{js}"
+    );
+    assert!(js.contains("+ \"!\""), "map callback missing:\n{js}");
+    assert!(
+        js.contains(".configure("),
+        "forEach callback missing:\n{js}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

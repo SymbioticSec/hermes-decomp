@@ -2,24 +2,43 @@
 // function headers). These mirror the `FunctionHeaderFlag` enum in Hermes'
 // `BytecodeFileFormat.h`.
 //
-// Bit layout (within the flags byte):
-//   bit 0 (0x01): strict mode
+// Bit layout (within the flags byte, matching upstream Hermes FunctionHeaderFlag):
+//   bits 0..1 (0x03): prohibitInvoke (0 = ProhibitCall, 1 = ProhibitConstruct, 2 = ProhibitNone)
+//   bit 2 (0x04): strict mode
 //   bit 3 (0x08): hasExceptionHandler, info section carries an exception table
-//   bit 4 (0x10): prohibitInvoke == ProhibitConstruct (cannot be used with `new`)
+//   bit 4 (0x10): hasDebugInfo
 //   bit 5 (0x20): overflowed, the header is a "large"/overflowed header stored
 //                 out-of-line; the inline fields encode the offset to it.
 
-// Strict-mode flag (bit 0).
-pub const FLAG_STRICT: u8 = 0x01;
+pub const FLAG_PROHIBIT_INVOKE_MASK: u8 = 0x03;
+// ProhibitConstruct value within bits 0..1 (cannot be used with `new`, e.g. arrows/methods).
+pub const FLAG_PROHIBIT_CONSTRUCT: u8 = 0x01;
+// Strict-mode flag (bit 2).
+pub const FLAG_STRICT: u8 = 0x04;
 // hasExceptionHandler flag (bit 3): the function's info section has an
 // exception handler table.
 pub const FLAG_HAS_EXCEPTION_HANDLER: u8 = 0x08;
-// prohibitConstruct flag (bit 4): function cannot be used as a constructor
-// (strong indicator of an arrow function).
-pub const FLAG_PROHIBIT_CONSTRUCT: u8 = 0x10;
+// hasDebugInfo flag (bit 4).
+pub const FLAG_HAS_DEBUG_INFO: u8 = 0x10;
 // Overflowed flag (bit 5): the function header is a large/overflowed header
 // stored out-of-line.
 pub const FLAG_OVERFLOWED: u8 = 0x20;
+
+// First version whose function headers dropped the `NumCacheNewObject` field:
+// the large header is one byte shorter (36 bytes) and the freed bit of the small
+// header widens `WriteCacheSize` from 6 to 7 bits.
+pub const FIRST_VERSION_WITH_SHORT_LARGE_HEADER: u32 = 99;
+
+// First version in which every serialized literal tagged `6 << 4` is `undefined`.
+// HBC 98 exists with both meanings; see `file::buffer`.
+pub const FIRST_VERSION_WITH_UNDEFINED_TAG: u32 = 99;
+
+// Most parameters a function is treated as having.
+//
+// `param_count` is a free 32-bit field of the large header that the VM never
+// checks, so a file that runs normally can claim billions of parameters. Real
+// functions stay far below this.
+pub const MAX_PARAM_COUNT: u32 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderLayout {
@@ -146,7 +165,14 @@ impl FunctionHeader {
         }
     }
 
+    // Declared parameters, `this` included, limited to `MAX_PARAM_COUNT` so that
+    // callers can size buffers and signatures from it.
     pub fn param_count(&self) -> u32 {
+        self.raw_param_count().min(MAX_PARAM_COUNT)
+    }
+
+    // The field exactly as stored in the file.
+    pub fn raw_param_count(&self) -> u32 {
         match self {
             FunctionHeader::Legacy(header) => header.param_count,
             FunctionHeader::Modern(header) => header.param_count,
@@ -165,9 +191,9 @@ impl FunctionHeader {
     }
 
     // Check if the function prohibits construction (cannot be used with `new`).
-    // This is a strong indicator of arrow functions.
+    // This is a strong indicator of arrow functions and methods.
     pub fn prohibit_construct(&self) -> bool {
-        self.flags() & FLAG_PROHIBIT_CONSTRUCT != 0
+        (self.flags() & FLAG_PROHIBIT_INVOKE_MASK) == FLAG_PROHIBIT_CONSTRUCT
     }
 
     // Check if the function is in strict mode.
@@ -187,5 +213,37 @@ impl FunctionHeader {
             FunctionHeader::Legacy(header) => Some(header.environment_size),
             FunctionHeader::Modern(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(param_count: u32) -> FunctionHeader {
+        FunctionHeader::Modern(ModernFunctionHeader {
+            function_id: 0,
+            offset: 0,
+            param_count,
+            loop_depth: 0,
+            bytecode_size_in_bytes: 0,
+            function_name: 0,
+            number_reg_count: 0,
+            non_ptr_reg_count: 0,
+            frame_size: 0,
+            read_cache_size: 0,
+            write_cache_size: 0,
+            num_cache_new_object: 0,
+            private_name_cache_size: 0,
+            flags: 0,
+            info_offset: 0,
+        })
+    }
+
+    #[test]
+    fn param_count_is_bounded_and_the_stored_value_kept() {
+        assert_eq!(header(3).param_count(), 3);
+        assert_eq!(header(0x7f00_0001).param_count(), MAX_PARAM_COUNT);
+        assert_eq!(header(0x7f00_0001).raw_param_count(), 0x7f00_0001);
     }
 }

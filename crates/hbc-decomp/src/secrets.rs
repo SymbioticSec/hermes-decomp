@@ -30,17 +30,33 @@ fn patterns() -> &'static [Pattern] {
         };
         vec![
             mk("aws", "aws_access_key_id", r"\bAKIA[0-9A-Z]{16}\b"),
+            mk("aws", "aws_temp_access_key_id", r"\bASIA[0-9A-Z]{16}\b"),
             mk(
                 "aws",
                 "aws_secret_access_key",
-                r#"(?i)aws.{0,20}secret.{0,20}['"][0-9a-zA-Z/+]{40}['"]"#,
+                r#"(?i)aws.{0,20}secret.{0,20}[:=]\s*['"]?[0-9a-zA-Z/+]{40}['"]?"#,
             ),
             mk("google", "gcp_api_key", r"\bAIza[0-9A-Za-z\-_]{35}\b"),
             mk("stripe", "stripe_live_key", r"\bsk_live_[0-9a-zA-Z]{20,}\b"),
             mk("stripe", "stripe_test_key", r"\bsk_test_[0-9a-zA-Z]{20,}\b"),
+            mk("openai", "openai_api_key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+            mk("anthropic", "anthropic_api_key", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
             mk("github", "github_pat", r"\bghp_[0-9A-Za-z]{36}\b"),
+            mk("github", "github_fine_grained_pat", r"\bgithub_pat_[0-9A-Za-z_]{22,}\b"),
             mk("github", "github_oauth", r"\bgho_[0-9A-Za-z]{36}\b"),
+            mk("github", "github_app_token", r"\bgh[su]_[0-9A-Za-z]{36}\b"),
             mk("slack", "slack_token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+            mk(
+                "slack",
+                "slack_webhook",
+                r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
+            ),
+            mk(
+                "sendgrid",
+                "sendgrid_api_key",
+                r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b",
+            ),
+            mk("twilio", "twilio_key", r"\b(?:AC|SK)[0-9a-f]{32}\b"),
             mk(
                 "jwt",
                 "jwt",
@@ -49,12 +65,17 @@ fn patterns() -> &'static [Pattern] {
             mk(
                 "private_key",
                 "pem_private_key",
-                r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+                r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+            ),
+            mk(
+                "database",
+                "db_connection_url",
+                r#"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/@]+:[^@\s/]+@[^\s"']+"#,
             ),
             mk(
                 "url",
                 "internal_url",
-                r#"https?://(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(?::\d+)?[^\s"']*"#,
+                r#"https?://(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)(?::\d+)?[^\s"']*"#,
             ),
             mk(
                 "url",
@@ -64,17 +85,17 @@ fn patterns() -> &'static [Pattern] {
             mk(
                 "generic",
                 "bearer_token",
-                r"(?i)bearer\s+[A-Za-z0-9\-._~+/]+=*",
+                r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]{16,}=*(?:\s|$)",
             ),
             mk(
                 "generic",
                 "password_assign",
-                r#"(?i)(password|passwd|pwd)\s*[:=]\s*['"][^'"]{4,}['"]"#,
+                r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*['"]?[^\s'"]{6,}['"]?"#,
             ),
             mk(
                 "generic",
                 "api_key_assign",
-                r#"(?i)(api[_-]?key|apikey|secret[_-]?key)\s*[:=]\s*['"][^'"]{8,}['"]"#,
+                r#"(?i)\b(?:api[_-]?key|apikey|secret[_-]?key)\s*[:=]\s*['"]?[^\s'"]{8,}['"]?"#,
             ),
         ]
     })
@@ -245,5 +266,25 @@ mod tests {
         let f = dummy_file(&[jwt]);
         let hits = scan_secrets(&f, &[]);
         assert!(hits.iter().any(|h| h.pattern_name == "jwt"));
+    }
+
+    #[test]
+    fn detects_modern_secrets_and_avoids_bearer_false_positive() {
+        let db = "postgres://admin:SuperSecretPass123@db.prod.local:5432/app";
+        let oai = format!("sk-proj-{}", "AbCdEf0123456789GhIjKlMnOp");
+        let ant = format!("sk-ant-{}", "AbCdEf0123456789GhIjKlMnOp");
+        let gh = format!("github_pat_{}", "1234567890abcdefghijklmno");
+        let pw = "password=mySecretValue99";
+        let benign = "Bearer token is missing";
+        let f = dummy_file(&[db, &oai, &ant, &gh, pw, benign]);
+        let hits = scan_secrets(&f, &[]);
+        assert!(hits.iter().any(|h| h.pattern_name == "db_connection_url"));
+        assert!(hits.iter().any(|h| h.pattern_name == "openai_api_key"));
+        assert!(hits.iter().any(|h| h.pattern_name == "anthropic_api_key"));
+        assert!(hits
+            .iter()
+            .any(|h| h.pattern_name == "github_fine_grained_pat"));
+        assert!(hits.iter().any(|h| h.pattern_name == "password_assign"));
+        assert!(!hits.iter().any(|h| h.value == benign));
     }
 }

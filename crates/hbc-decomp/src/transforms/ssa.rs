@@ -1,4 +1,4 @@
-use crate::analysis::reaching::{DefSite, ReachingDefs};
+use crate::analysis::reaching::BitReachingDefs;
 use crate::ir::{
     AssignTarget, Binding, Expression, MutVisitor, Statement, Terminator, Value, Visitor, CFG,
 };
@@ -47,57 +47,50 @@ pub fn transform_to_ssa(cfg: &mut CFG) {
 // PutOwnBySlotIdx whose register was reused) into a single name. The HBC >=97
 // allocator reuses registers far more aggressively, so precise splitting matters.
 fn split_live_ranges(cfg: &mut CFG) {
-    let rd = ReachingDefs::analyze(cfg);
-
-    // Enumerate every register definition site, in CFG order (deterministic).
-    let mut def_list: Vec<DefSite> = Vec::new();
-    let mut def_id: HashMap<DefSite, usize> = HashMap::new();
-    for block in cfg.blocks() {
-        for (i, stmt) in block.statements.iter().enumerate() {
-            if let Statement::Assign {
-                target: AssignTarget::Binding(Binding::Register(r)),
-                ..
-            } = stmt
-            {
-                let site = DefSite {
-                    block: block.id,
-                    stmt_index: i,
-                    register: *r,
-                };
-                def_id.insert(site, def_list.len());
-                def_list.push(site);
-            }
-        }
-    }
-    if def_list.is_empty() {
+    let rd = BitReachingDefs::analyze(cfg);
+    if rd.sites.is_empty() {
         return;
     }
-    let mut uf = UnionFind::new(def_list.len());
+    let mut uf = UnionFind::new(rd.sites.len());
 
-    // Pass 1, union the reaching definitions of every use.
+    // Pass 1: union the reaching definitions of every use.
     for block in cfg.blocks() {
-        let mut cur = block_entry_reaching(&rd, block.id);
+        let mut local_def: HashSet<u32> = HashSet::new();
+        let mut unioned_entry: HashSet<u32> = HashSet::new();
         for (i, stmt) in block.statements.iter().enumerate() {
             for r in stmt_reads(stmt) {
-                union_reaching(&mut uf, &def_id, cur.get(&r));
+                if !local_def.contains(&r) && unioned_entry.insert(r) {
+                    let mut first: Option<usize> = None;
+                    rd.for_each_reaching_in_reg(block.id, r, |d| {
+                        if let Some(f) = first {
+                            uf.union(f, d);
+                        } else {
+                            first = Some(d);
+                        }
+                    });
+                }
             }
             if let Statement::Assign {
                 target: AssignTarget::Binding(Binding::Register(r)),
                 ..
             } = stmt
             {
-                cur.insert(
-                    *r,
-                    vec![DefSite {
-                        block: block.id,
-                        stmt_index: i,
-                        register: *r,
-                    }],
-                );
+                if rd.def_id_at(block.id, i).is_some() {
+                    local_def.insert(*r);
+                }
             }
         }
         for r in terminator_reads(&block.terminator) {
-            union_reaching(&mut uf, &def_id, cur.get(&r));
+            if !local_def.contains(&r) && unioned_entry.insert(r) {
+                let mut first: Option<usize> = None;
+                rd.for_each_reaching_in_reg(block.id, r, |d| {
+                    if let Some(f) = first {
+                        uf.union(f, d);
+                    } else {
+                        first = Some(d);
+                    }
+                });
+            }
         }
     }
 
@@ -105,40 +98,36 @@ fn split_live_ranges(cfg: &mut CFG) {
     // Numbers start high to avoid colliding with physical registers / parameters.
     let mut class_reg: HashMap<usize, u32> = HashMap::new();
     let mut next: u32 = 10000;
-    for id in 0..def_list.len() {
+    let mut version_for_def: Vec<u32> = Vec::with_capacity(rd.sites.len());
+    for id in 0..rd.sites.len() {
         let root = uf.find(id);
-        class_reg.entry(root).or_insert_with(|| {
+        let v = *class_reg.entry(root).or_insert_with(|| {
             let v = next;
             next += 1;
             v
         });
+        version_for_def.push(v);
     }
-    let version_of = |uf: &mut UnionFind, site: &DefSite| -> Option<u32> {
-        def_id.get(site).map(|&id| {
-            let root = uf.find(id);
-            class_reg[&root]
-        })
-    };
 
-    // Pass 2, rewrite uses and definitions to their class's register number.
+    let all_regs: Vec<u32> = rd.regs().collect();
+
+    // Pass 2: rewrite uses and definitions to their class's register number.
     for block_id in cfg.block_ids().collect::<Vec<_>>() {
-        let mut cur = block_entry_reaching(&rd, block_id);
+        // Every reaching def of register `r` at block entry was unioned into one
+        // class in pass 1, so the first reaching def gives `r`'s SSA version.
+        let mut read_map: BTreeMap<u32, u32> = BTreeMap::new();
+        for &r in &all_regs {
+            if let Some(d) = rd.first_reaching_in_reg(block_id, r) {
+                read_map.insert(r, version_for_def[d]);
+            }
+        }
+
         let stmts = match cfg.get_mut(block_id) {
             Some(b) => std::mem::take(&mut b.statements),
             None => continue,
         };
         let mut new_stmts = Vec::with_capacity(stmts.len());
         for (i, mut stmt) in stmts.into_iter().enumerate() {
-            // A read of register r resolves to the version of the class its
-            // current reaching defs belong to (they were all unioned in pass 1).
-            let read_map: BTreeMap<u32, u32> = cur
-                .iter()
-                .filter_map(|(r, defs)| {
-                    let first = defs.first()?;
-                    version_of(&mut uf, first).map(|v| (*r, v))
-                })
-                .collect();
-
             let def_orig = match &stmt {
                 Statement::Assign {
                     target: AssignTarget::Binding(Binding::Register(r)),
@@ -147,15 +136,13 @@ fn split_live_ranges(cfg: &mut CFG) {
                 _ => None,
             };
 
-            rewrite_reads_in_stmt(&mut stmt, &read_map);
+            if !read_map.is_empty() {
+                rewrite_reads_in_stmt(&mut stmt, &read_map);
+            }
 
             if let Some(r) = def_orig {
-                let site = DefSite {
-                    block: block_id,
-                    stmt_index: i,
-                    register: r,
-                };
-                if let Some(v) = version_of(&mut uf, &site) {
+                if let Some(d) = rd.def_id_at(block_id, i) {
+                    let v = version_for_def[d];
                     if let Statement::Assign {
                         target: AssignTarget::Binding(Binding::Register(t)),
                         ..
@@ -163,22 +150,17 @@ fn split_live_ranges(cfg: &mut CFG) {
                     {
                         *t = v;
                     }
+                    read_map.insert(r, v);
                 }
-                cur.insert(r, vec![site]);
             }
             new_stmts.push(stmt);
         }
 
-        let read_map: BTreeMap<u32, u32> = cur
-            .iter()
-            .filter_map(|(r, defs)| {
-                let first = defs.first()?;
-                version_of(&mut uf, first).map(|v| (*r, v))
-            })
-            .collect();
         if let Some(block) = cfg.get_mut(block_id) {
             block.statements = new_stmts;
-            rewrite_reads_in_terminator(&mut block.terminator, &read_map);
+            if !read_map.is_empty() {
+                rewrite_reads_in_terminator(&mut block.terminator, &read_map);
+            }
         }
     }
 }
@@ -210,34 +192,6 @@ impl UnionFind {
         let (ra, rb) = (self.find(a), self.find(b));
         if ra != rb {
             self.parent[ra] = rb;
-        }
-    }
-}
-
-// Reaching definitions on entry to a block, grouped by register.
-fn block_entry_reaching(
-    rd: &ReachingDefs,
-    block: crate::ir::BlockId,
-) -> HashMap<u32, Vec<DefSite>> {
-    let mut cur: HashMap<u32, Vec<DefSite>> = HashMap::new();
-    if let Some(in_set) = rd.reaching_in.get(&block) {
-        for d in in_set {
-            cur.entry(d.register).or_default().push(*d);
-        }
-    }
-    cur
-}
-
-// Union together all definitions that reach a single use.
-fn union_reaching(
-    uf: &mut UnionFind,
-    def_id: &HashMap<DefSite, usize>,
-    defs: Option<&Vec<DefSite>>,
-) {
-    if let Some(defs) = defs {
-        let ids: Vec<usize> = defs.iter().filter_map(|d| def_id.get(d).copied()).collect();
-        for w in ids.windows(2) {
-            uf.union(w[0], w[1]);
         }
     }
 }

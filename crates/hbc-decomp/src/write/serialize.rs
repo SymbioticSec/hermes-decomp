@@ -12,7 +12,30 @@ use crate::format::{HeaderLayout, FLAG_OVERFLOWED};
 use crate::opcode::BytecodeFormat;
 
 use super::footer::{append_footer, rehash_footer};
-use super::header_write::{write_function_header_legacy_small, write_legacy_header};
+use super::header_write::{
+    modern_large_header_len, write_function_header_legacy_small, write_legacy_header,
+    HeaderLocation,
+};
+
+// Bytecode versions the writer knows the layout of.
+pub const MIN_VERSION: u32 = 40;
+pub const MAX_VERSION: u32 = 99;
+
+// First version with the modern header layout.
+const MODERN_MIN_VERSION: u32 = 97;
+
+// Function header flags of a plain function: the low two bits are ProhibitInvoke,
+// where 2 means the function may be both called and constructed.
+const PROHIBIT_NONE: u8 = 0b10;
+
+pub(crate) fn check_supported_version(version: u32) -> Result<()> {
+    if (MIN_VERSION..=MAX_VERSION).contains(&version) {
+        return Ok(());
+    }
+    Err(Error::Write(format!(
+        "unsupported bytecode version {version}: expected {MIN_VERSION} to {MAX_VERSION}"
+    )))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SerializeOptions {
@@ -60,6 +83,20 @@ pub fn write_file(
     std::fs::write(path, bytes).map_err(Error::Io)
 }
 
+// Finalize a rebuilt image and make `file` describe it. Offsets, sizes and
+// sections move when an image is rebuilt, so the model is parsed again rather
+// than patched: a later edit of the same `file` must not start from stale ones.
+// `file` is left untouched when the image does not parse.
+pub(crate) fn commit_image(file: &mut BytecodeFile, image: Vec<u8>) -> Result<Vec<u8>> {
+    let out = finalize_raw_image(image)?;
+    *file = BytecodeFile::parse_with_layout(
+        &out,
+        file.header.layout,
+        file.header.function_header_layout,
+    )?;
+    Ok(out)
+}
+
 // Rebuild a complete image from `raw_bytes` after in-place mutations to the
 // working buffer (function bodies / string storage). Always rehashes footer and
 // updates file_length.
@@ -78,7 +115,37 @@ pub fn finalize_raw_image(mut buf: Vec<u8>) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-// ---- create-from-scratch helpers (legacy layout, non-overflow headers) ----
+// ---- create-from-scratch helpers ----
+
+// Small string table entries and their storage. Hermes keeps one byte per
+// character only for pure ASCII text; anything else is UTF-16.
+fn encode_string_table(strings: &[String]) -> Result<(Vec<u32>, Vec<u8>)> {
+    let mut storage = Vec::new();
+    let mut entries = Vec::with_capacity(strings.len());
+    for s in strings {
+        let is_utf16 = !s.is_ascii();
+        if is_utf16 && !storage.len().is_multiple_of(2) {
+            storage.push(0);
+        }
+        let offset = storage.len();
+        let length = if is_utf16 {
+            storage.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+            (storage.len() - offset) / 2
+        } else {
+            storage.extend_from_slice(s.as_bytes());
+            s.len()
+        };
+        if length >= 0xff || offset >= 0x80_0000 {
+            return Err(Error::Write(
+                "create: string too long for small-table entry (overflow table not implemented)"
+                    .into(),
+            ));
+        }
+        // isUTF16 | offset<<1 | length<<24
+        entries.push(((length as u32) << 24) | ((offset as u32) << 1) | u32::from(is_utf16));
+    }
+    Ok((entries, storage))
+}
 
 // Build a minimal v96-style legacy HBC: one global function with the given body
 // and string table. Used by `create` and tests.
@@ -87,30 +154,16 @@ pub fn build_minimal_legacy(
     strings: &[String],
     global_body: &[u8],
 ) -> Result<Vec<u8>> {
-    if version >= 97 {
-        return Err(Error::Write(
-            "create_minimal: modern headers (v>=97) not yet supported, use v96 or lower".into(),
-        ));
+    check_supported_version(version)?;
+    if version >= MODERN_MIN_VERSION {
+        return Err(Error::Write(format!(
+            "build_minimal_legacy: version {version} uses modern headers, \
+             use build_minimal_modern"
+        )));
     }
 
     // Header is written last-pass with correct sizes; build body sections first.
-    let mut string_storage = Vec::new();
-    let mut small_entries = Vec::new();
-    for s in strings {
-        let offset = string_storage.len() as u32;
-        let bytes = s.as_bytes();
-        let length = bytes.len() as u32;
-        if length >= 0xff || offset >= 0x800000 {
-            return Err(Error::Write(
-                "create: string too long for small-table entry (overflow table not implemented)"
-                    .into(),
-            ));
-        }
-        string_storage.extend_from_slice(bytes);
-        // isUTF16=0 | offset<<1 | length<<24
-        let raw = (length << 24) | ((offset & 0x7f_ffff) << 1);
-        small_entries.push(raw);
-    }
+    let (small_entries, string_storage) = encode_string_table(strings)?;
 
     // String kinds: one run of String kind covering all strings.
     let string_kind_raw: u32 = strings.len() as u32; // high bit 0 = String
@@ -172,8 +225,8 @@ pub fn build_minimal_legacy(
         0, // env
         0,
         0,
-        0x12, // flags: no-construct typical
-    );
+        PROHIBIT_NONE,
+    )?;
     buf[func_header_pos..func_header_pos + 16].copy_from_slice(&fh);
 
     // Write header fields
@@ -227,29 +280,15 @@ pub fn build_minimal_modern(
 ) -> Result<Vec<u8>> {
     use super::header_write::write_modern_header;
 
-    if version < 97 {
-        return Err(Error::Write(
-            "build_minimal_modern: version must be 97 or newer".into(),
-        ));
+    check_supported_version(version)?;
+    if version < MODERN_MIN_VERSION {
+        return Err(Error::Write(format!(
+            "build_minimal_modern: version {version} uses legacy headers, \
+             use build_minimal_legacy"
+        )));
     }
 
-    let mut string_storage = Vec::new();
-    let mut small_entries = Vec::new();
-    for s in strings {
-        let offset = string_storage.len() as u32;
-        let bytes = s.as_bytes();
-        let length = bytes.len() as u32;
-        if length >= 0xff || offset >= 0x80_0000 {
-            return Err(Error::Write(
-                "create: string too long for small-table entry (overflow table not implemented)"
-                    .into(),
-            ));
-        }
-        string_storage.extend_from_slice(bytes);
-        // isUTF16=0 | offset<<1 | length<<24
-        let raw = (length << 24) | ((offset & 0x7f_ffff) << 1);
-        small_entries.push(raw);
-    }
+    let (small_entries, string_storage) = encode_string_table(strings)?;
     let string_kind_raw: u32 = strings.len() as u32; // high bit 0 = String
 
     // Placeholder 128 byte header, filled after layout.
@@ -289,7 +328,7 @@ pub fn build_minimal_modern(
 
     // Out-of-line large header (FunctionInfo), 4 byte aligned. Field order matches
     // the parser: offset, param, loop_depth, size, name, numReg, nonPtrReg, frame,
-    // then read/write/newObj/privateName caches and the flags byte.
+    // then read/write/newObj (before v99)/privateName caches and the flags byte.
     let large_header_pos = buf.len() as u32;
     let large: [u32; 8] = [
         instruction_offset,       // body offset
@@ -304,11 +343,11 @@ pub fn build_minimal_modern(
     for v in large {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    // read/write/newObj/private caches = 0, then the flags byte. In Hermes the low
-    // two bits are ProhibitInvoke where 0 means ProhibitCall (must use `new`), so a
-    // plain callable global needs ProhibitNone, value 2.
-    const PROHIBIT_NONE: u8 = 0b10;
-    buf.extend_from_slice(&[0u8, 0, 0, 0, PROHIBIT_NONE]);
+    // Every cache size is 0, then the flags byte. v99 has one cache byte less, and
+    // the VM reads the flags at that version's exact position.
+    let header_end = large_header_pos as usize + modern_large_header_len(version);
+    buf.resize(header_end - 1, 0);
+    buf.push(PROHIBIT_NONE);
     align4(&mut buf);
 
     // Small header points at the large header. large_ptr = (name << 24) | (ptr &
@@ -338,7 +377,7 @@ pub fn build_minimal_modern(
     Ok(buf)
 }
 
-fn align4(buf: &mut Vec<u8>) {
+pub(crate) fn align4(buf: &mut Vec<u8>) {
     while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
@@ -362,11 +401,18 @@ pub fn section_offset(file: &BytecodeFile, name: &str) -> Option<u32> {
 }
 
 // Check whether any function header is overflowed (large header out-of-line).
+//
+// Read from the raw small headers: the parsed header of an overflowed function is
+// its large header, whose flags do not carry the overflowed bit.
 pub fn has_overflowed_functions(file: &BytecodeFile) -> bool {
-    file.function_headers.iter().any(|h| match h {
-        crate::format::FunctionHeader::Legacy(l) => l.flags & FLAG_OVERFLOWED != 0,
-        crate::format::FunctionHeader::Modern(m) => m.flags & FLAG_OVERFLOWED != 0,
-    })
+    let Some(raw) = file.raw_bytes.as_deref() else {
+        return file
+            .function_headers
+            .iter()
+            .any(|h| h.flags() & FLAG_OVERFLOWED != 0);
+    };
+    (0..file.function_headers.len() as u32)
+        .any(|id| HeaderLocation::locate(file, raw, id).is_ok_and(|h| h.is_overflowed()))
 }
 
 pub fn layout_is_legacy(file: &BytecodeFile) -> bool {
@@ -379,6 +425,39 @@ mod tests {
     use crate::file::BytecodeFile;
     use crate::opcode::BytecodeFormat;
     use crate::write::footer::verify_footer;
+    use crate::write::testdata;
+
+    #[test]
+    fn overflowed_functions_are_seen_in_both_layouts() {
+        for (bytes, expected) in [
+            (testdata::patch_v96(), false),
+            (testdata::large_v96(), true),
+            (testdata::patch_v98(), true),
+        ] {
+            let file = BytecodeFile::parse_auto(&bytes).unwrap();
+            assert_eq!(has_overflowed_functions(&file), expected);
+        }
+    }
+
+    #[test]
+    fn builders_reject_versions_of_the_other_layout_and_unknown_ones() {
+        let strings = ["global".to_string()];
+        for version in [0, 39, 97, 100, 500] {
+            assert!(build_minimal_legacy(version, &strings, &[0]).is_err());
+        }
+        for version in [0, 96, 100, 500] {
+            assert!(build_minimal_modern(version, &strings, &[0]).is_err());
+        }
+    }
+
+    #[test]
+    fn serializing_a_v74_image_keeps_every_byte() {
+        let bytes = testdata::patch_v74();
+        let file = BytecodeFile::parse_auto(&bytes).unwrap();
+        let format = BytecodeFormat::for_version(74).unwrap();
+        let out = serialize_file(&file, &format, &SerializeOptions::default()).unwrap();
+        assert_eq!(out, bytes);
+    }
 
     #[test]
     fn identity_serialize_v96() {

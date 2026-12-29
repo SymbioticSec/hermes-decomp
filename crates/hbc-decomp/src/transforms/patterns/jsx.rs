@@ -71,12 +71,21 @@ fn is_modern_factory(callee: &Expression) -> bool {
     )
 }
 
+fn is_intrinsic_tag(tag: &str) -> bool {
+    tag.starts_with(|c: char| c.is_ascii_lowercase())
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
 fn build_jsx_element(callee: &Expression, arguments: &[Expression]) -> Option<Expression> {
     // JSX tags must be identifiers or member paths (or string HTML tags).
     // Calls like `importDefault(36)` are valid createElement first-args but NOT
     // valid JSX tag forms, leave those as jsx()/createElement() calls.
     let tag_name = match &arguments[0] {
-        Expression::Value(Value::Constant(Constant::String(s))) => s.clone(),
+        // A tag starting with an upper case letter reads as a variable, so only
+        // a lower case string (`"div"`) is a tag of its own.
+        Expression::Value(Value::Constant(Constant::String(s))) if is_intrinsic_tag(s) => s.clone(),
         Expression::Value(Value::Binding(Binding::Variable(v))) => v.clone(),
         Expression::Member {
             object, property, ..

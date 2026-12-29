@@ -133,9 +133,17 @@ fn sha256_hex(data: &[u8]) -> String {
 // tolerated).
 fn expected_sha256(sha256sums: &str, filename: &str) -> Option<String> {
     for line in sha256sums.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let mut parts = line.split_whitespace();
-        let sum = parts.next()?;
-        let name = parts.next()?;
+        let Some(sum) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
         if name.trim_start_matches('*') == filename {
             return Some(sum.to_lowercase());
         }
@@ -380,11 +388,7 @@ mod tests {
 
     #[test]
     fn parse_sha256sums_matches_and_tolerates_star() {
-        let sums = "\
-abc123  hermes-decomp-v0.1.6-linux-x86_64.tar.gz
-DEF456  hermes-decomp-v0.1.6-macos-arm64.tar.gz
-789aaa *hermes-decomp-v0.1.6-windows-x86_64.zip
-";
+        let sums = "\n# comment\nabc123  hermes-decomp-v0.1.6-linux-x86_64.tar.gz\n\nDEF456  hermes-decomp-v0.1.6-macos-arm64.tar.gz\n789aaa *hermes-decomp-v0.1.6-windows-x86_64.zip\n";
         assert_eq!(
             expected_sha256(sums, "hermes-decomp-v0.1.6-macos-arm64.tar.gz").as_deref(),
             Some("def456")

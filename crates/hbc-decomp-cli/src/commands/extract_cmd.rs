@@ -13,15 +13,22 @@ fn build_cached_pipeline(
     file: &BytecodeFile,
     format: &BytecodeFormat,
     bytes: &[u8],
-    cache_path: &Path,
+    cache_path: Option<&Path>,
 ) -> Result<PipelineContext, Box<dyn Error>> {
-    Ok(PipelineContext::build_cached(
-        file,
-        format,
-        &DecompileOptionsV2::optimized(),
-        bytes,
-        cache_path,
-    )?)
+    match cache_path {
+        Some(path) => Ok(PipelineContext::build_cached(
+            file,
+            format,
+            &DecompileOptionsV2::optimized(),
+            bytes,
+            path,
+        )?),
+        None => Ok(PipelineContext::build_with_options(
+            file,
+            format,
+            &DecompileOptionsV2::optimized(),
+        )?),
+    }
 }
 
 pub fn run_extract(
@@ -29,7 +36,7 @@ pub fn run_extract(
     format: &BytecodeFormat,
     output_dir: &Path,
     bytes: &[u8],
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     // The full pipeline always resolves strings; kept for CLI signature stability.
     _resolve_strings: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -47,10 +54,15 @@ pub fn run_extract(
 
     for module in &modules {
         // Prefix with the module ID so distinct modules that share an inferred
-        // name (common in large bundles) never overwrite each other.
+        // name (common in large bundles) never overwrite each other. Sanitize
+        // path separators, NULs, control characters, and overlong names.
         let filename = if let Some(name) = &module.name {
-            let safe_name = name.replace(['/', '\\'], "_");
-            format!("{}_{safe_name}.js", module.module_id)
+            let safe_name = sanitize_module_filename(name);
+            if safe_name.is_empty() {
+                format!("module_{}.js", module.module_id)
+            } else {
+                format!("{}_{safe_name}.js", module.module_id)
+            }
         } else {
             format!("module_{}.js", module.module_id)
         };
@@ -63,16 +75,16 @@ pub fn run_extract(
 
         let code = ctx.generate_function_code(file, module.function_id);
 
-        // Add header
+        // Add header (strip newlines so module/export names cannot break out of comments).
         let mut content = String::new();
         content.push_str(&format!("// Module ID: {}\n", module.module_id));
         content.push_str(&format!("// Function ID: {}\n", module.function_id));
         if let Some(name) = &module.name {
-            content.push_str(&format!("// Name: {name}\n"));
+            content.push_str(&format!("// Name: {}\n", sanitize_comment(name)));
         }
         content.push_str(&format!("// Dependencies: {:?}\n", module.dependencies));
         if !module.exports.is_empty() {
-            let mut names: Vec<_> = module.exports.keys().cloned().collect();
+            let mut names: Vec<_> = module.exports.keys().map(|k| sanitize_comment(k)).collect();
             names.sort();
             content.push_str(&format!("// Exports: {}\n", names.join(", ")));
         }
@@ -90,7 +102,7 @@ pub fn print_modules(
     file: &BytecodeFile,
     format: &hbc_decomp::BytecodeFormat,
     bytes: &[u8],
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     limit: Option<usize>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -156,7 +168,7 @@ pub fn print_module_deps(
     file: &BytecodeFile,
     format: &hbc_decomp::BytecodeFormat,
     bytes: &[u8],
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     module_id: u32,
     depth: usize,
     json: bool,
@@ -209,12 +221,38 @@ pub fn print_module_deps(
             }
         }
     } else {
-        println!("Module {module_id} not found in registry.");
-        println!("\nRegistry contains {} modules.", registry.modules.len());
-        println!("\nTip: Use 'hermes-dec modules <file>' to list all modules.");
+        return Err(format!(
+            "Module {module_id} not found in registry ({} modules). Tip: use `hermes-decomp modules <file>` to list all modules.",
+            registry.modules.len()
+        )
+        .into());
     }
 
     Ok(())
+}
+
+fn sanitize_module_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '/'
+                || c == '\\'
+                || c == '\0'
+                || c.is_control()
+                || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ', '_']);
+    trimmed.chars().take(120).collect()
+}
+
+fn sanitize_comment(s: &str) -> String {
+    s.replace(['\r', '\n', '\0'], " ")
 }
 
 // The module listing as a JSON document: the first `limit` modules in id order
@@ -338,5 +376,15 @@ mod tests {
         assert_eq!(back["tree"]["children"][0]["module_id"], 2);
         assert_eq!(back["dependents"][0]["module_id"], 0);
         assert!(deps_json(&registry(), 42, 1).is_err());
+    }
+
+    #[test]
+    fn sanitizes_module_filename_and_comments() {
+        assert_eq!(
+            sanitize_module_filename("../../evil\0name:1"),
+            "evil_name_1"
+        );
+        assert!(sanitize_module_filename(&"a".repeat(300)).len() <= 120);
+        assert_eq!(sanitize_comment("foo\nbar\rbaz"), "foo bar baz");
     }
 }

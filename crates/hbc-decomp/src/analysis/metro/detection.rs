@@ -15,6 +15,7 @@ impl MetroDetector {
         let mut reg_functions: HashMap<String, u32> = HashMap::new();
         let mut reg_arrays: HashMap<String, Vec<u32>> = HashMap::new();
         let mut reg_integers: HashMap<String, u32> = HashMap::new();
+        let mut reg_members: HashMap<String, String> = HashMap::new();
 
         for stmt in statements {
             Self::analyze_stmt(
@@ -22,6 +23,7 @@ impl MetroDetector {
                 &mut reg_functions,
                 &mut reg_arrays,
                 &mut reg_integers,
+                &mut reg_members,
                 registry,
                 param_counts,
             );
@@ -33,6 +35,7 @@ impl MetroDetector {
         reg_functions: &mut HashMap<String, u32>,
         reg_arrays: &mut HashMap<String, Vec<u32>>,
         reg_integers: &mut HashMap<String, u32>,
+        reg_members: &mut HashMap<String, String>,
         registry: &mut MetroRegistry,
         param_counts: &HashMap<u32, u32>,
     ) {
@@ -51,6 +54,19 @@ impl MetroDetector {
                     if let Some(deps) = extract_array_of_integers(value, Some(reg_integers)) {
                         reg_arrays.insert(name.clone(), deps);
                     }
+                    match value {
+                        Expression::Member { property, .. } => match member_name(property) {
+                            Some(m) => {
+                                reg_members.insert(name.clone(), m);
+                            }
+                            None => {
+                                reg_members.remove(&name);
+                            }
+                        },
+                        _ => {
+                            reg_members.remove(&name);
+                        }
+                    }
                     if let Some(n) = extract_integer(value) {
                         reg_integers.insert(name.clone(), n);
                     }
@@ -61,6 +77,7 @@ impl MetroDetector {
                     reg_functions,
                     reg_arrays,
                     reg_integers,
+                    reg_members,
                     registry,
                     param_counts,
                 );
@@ -71,6 +88,7 @@ impl MetroDetector {
                     reg_functions,
                     reg_arrays,
                     reg_integers,
+                    reg_members,
                     registry,
                     param_counts,
                 );
@@ -86,6 +104,7 @@ impl MetroDetector {
                         reg_functions,
                         reg_arrays,
                         reg_integers,
+                        reg_members,
                         registry,
                         param_counts,
                     );
@@ -96,6 +115,7 @@ impl MetroDetector {
                         reg_functions,
                         reg_arrays,
                         reg_integers,
+                        reg_members,
                         registry,
                         param_counts,
                     );
@@ -108,6 +128,7 @@ impl MetroDetector {
                         reg_functions,
                         reg_arrays,
                         reg_integers,
+                        reg_members,
                         registry,
                         param_counts,
                     );
@@ -120,6 +141,7 @@ impl MetroDetector {
                         reg_functions,
                         reg_arrays,
                         reg_integers,
+                        reg_members,
                         registry,
                         param_counts,
                     );
@@ -132,6 +154,7 @@ impl MetroDetector {
                         reg_functions,
                         reg_arrays,
                         reg_integers,
+                        reg_members,
                         registry,
                         param_counts,
                     );
@@ -146,22 +169,33 @@ impl MetroDetector {
         reg_functions: &HashMap<String, u32>,
         reg_arrays: &HashMap<String, Vec<u32>>,
         reg_integers: &HashMap<String, u32>,
+        reg_members: &HashMap<String, String>,
         registry: &mut MetroRegistry,
         param_counts: &HashMap<u32, u32>,
     ) {
-        if let Expression::Call {
-            callee: _,
-            arguments,
-        } = expr
-        {
-            // Debug print
-            if arguments.len() >= 3 {
-                // println!("DEBUG: checking call with {} args", arguments.len());
+        if let Expression::Call { callee, arguments } = expr {
+            // A method call such as `xs.reduce(fn, 0)` has the same
+            // (this, function, integer) shape as a dependency-free `__d` call.
+            // Reject callees known to be a member other than `__d`.
+            let method = match &**callee {
+                Expression::Member { property, .. } => member_name(property),
+                Expression::Value(Value::Binding(Binding::Register(r))) => {
+                    reg_members.get(&format!("r{r}")).cloned()
+                }
+                _ => None,
+            };
+            if matches!(method, Some(ref m) if m != "__d") {
+                return;
             }
 
             // Metro format: __d(undefined, factory, moduleId, deps)
             // Arguments: [0] = undefined/context, [1] = function, [2] = moduleId, [3] = deps
-            if arguments.len() == 4 {
+            // tooling-eval local patch: Metro emits __d(factory, id) with no deps
+            // array for dependency-free modules (Call3: this, factory, id). Those
+            // were skipped (802 of 4,738 modules in a production RN bundle, incl. React core).
+            // Development bundles add the module's path: __d(factory, id, deps, "path").
+            let has_verbose_name = arguments.len() == 5 && is_string(&arguments[4]);
+            if arguments.len() == 4 || arguments.len() == 3 || has_verbose_name {
                 // Get function ID - either directly or via register/variable lookup
                 let function_id = match &arguments[1] {
                     Expression::Function { id, .. } => Some(id.0),
@@ -192,10 +226,13 @@ impl MetroDetector {
                 };
 
                 // Get dependencies - either directly or via register/variable lookup
-                let dependencies = match &arguments[3] {
+                let no_deps = Expression::Array {
+                    elements: Vec::new(),
+                };
+                let deps_expr = arguments.get(3).unwrap_or(&no_deps);
+                let dependencies = match deps_expr {
                     Expression::Array { .. } => {
-                        extract_array_of_integers(&arguments[3], Some(reg_integers))
-                            .unwrap_or_default()
+                        extract_array_of_integers(deps_expr, Some(reg_integers)).unwrap_or_default()
                     }
                     Expression::Value(Value::Binding(Binding::Register(r))) => reg_arrays
                         .get(&format!("r{r}"))
@@ -242,6 +279,22 @@ impl MetroDetector {
             }
         }
     }
+}
+
+fn member_name(property: &crate::ir::PropertyKey) -> Option<String> {
+    match property {
+        crate::ir::PropertyKey::Ident(p) | crate::ir::PropertyKey::String(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+// The verbose module name of a development `__d` call: a string literal, or a
+// binding holding one.
+fn is_string(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Value(Value::Constant(crate::ir::Constant::String(_)) | Value::Binding(_))
+    )
 }
 
 fn extract_integer(expr: &Expression) -> Option<u32> {
@@ -306,4 +359,92 @@ pub(crate) fn is_meaningful_name(name: &str) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AssignTarget, Constant, FunctionId, PropertyKey};
+
+    fn stmts(prop: &str) -> Vec<Statement> {
+        let reg = |r: u32| Expression::Value(Value::Binding(Binding::Register(r)));
+        vec![
+            Statement::Assign {
+                target: AssignTarget::Binding(Binding::Register(1)),
+                value: Expression::Member {
+                    object: Box::new(reg(0)),
+                    property: PropertyKey::Ident(prop.into()),
+                    optional: false,
+                },
+            },
+            Statement::Expr(Expression::Call {
+                callee: Box::new(reg(1)),
+                arguments: vec![
+                    reg(0),
+                    Expression::Function {
+                        id: FunctionId(5),
+                        name: None,
+                        is_arrow: false,
+                        is_async: false,
+                        is_generator: false,
+                    },
+                    Expression::Value(Value::Constant(Constant::Integer(0))),
+                ],
+            }),
+        ]
+    }
+
+    #[test]
+    fn method_call_with_function_and_int_is_not_a_module() {
+        let mut registry = MetroRegistry::default();
+        MetroDetector::analyze_statements(&stmts("reduce"), &mut registry, &HashMap::new());
+        assert!(registry.modules.is_empty());
+    }
+
+    // `__d(factory, id, deps, "path")`, with the callee read from `prop`.
+    fn dev_stmts(prop: &str, last: Expression) -> Vec<Statement> {
+        let mut stmts = stmts(prop);
+        if let Some(Statement::Expr(Expression::Call { arguments, .. })) = stmts.last_mut() {
+            arguments.push(Expression::Array {
+                elements: vec![Some(Expression::Value(Value::Constant(Constant::Integer(
+                    7,
+                ))))],
+            });
+            arguments.push(last);
+        }
+        stmts
+    }
+
+    #[test]
+    fn define_call_with_a_verbose_name_is_a_module() {
+        let mut registry = MetroRegistry::default();
+        let path = Expression::constant(Constant::String("src/App.js".into()));
+        MetroDetector::analyze_statements(&dev_stmts("__d", path), &mut registry, &HashMap::new());
+        assert_eq!(registry.modules.len(), 1);
+        assert_eq!(registry.modules[&0].dependencies, vec![7]);
+        assert_eq!(registry.modules[&0].function_id, 5);
+    }
+
+    #[test]
+    fn five_arguments_without_a_name_or_on_another_method_are_not_a_module() {
+        for (prop, last) in [
+            ("reduce", Constant::String("src/App.js".into())),
+            ("__d", Constant::Integer(3)),
+        ] {
+            let mut registry = MetroRegistry::default();
+            MetroDetector::analyze_statements(
+                &dev_stmts(prop, Expression::constant(last)),
+                &mut registry,
+                &HashMap::new(),
+            );
+            assert!(registry.modules.is_empty(), "{prop}");
+        }
+    }
+
+    #[test]
+    fn dependency_free_define_call_is_still_a_module() {
+        let mut registry = MetroRegistry::default();
+        MetroDetector::analyze_statements(&stmts("__d"), &mut registry, &HashMap::new());
+        assert_eq!(registry.modules.len(), 1);
+    }
 }

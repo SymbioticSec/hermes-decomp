@@ -1,7 +1,11 @@
 // Definition-site closure naming, infers names from what value is assigned to closure_N.
 
 use super::closure_usage::{ident_from_property, is_closure_name};
-use crate::ir::{AssignTarget, Binding, Constant, Expression, PropertyKey, Statement, Value};
+use super::slot_names::{Slot, SlotNames};
+use crate::analysis::ClosureContext;
+use crate::ir::{
+    AssignTarget, Binding, Constant, Expression, PropertyKey, Statement, Value, Visitor,
+};
 use std::collections::BTreeMap;
 
 use super::closure_definitions::{collect_existing_names, make_unique_name};
@@ -11,114 +15,75 @@ use super::closure_definitions::{collect_existing_names, make_unique_name};
 // at what value is assigned to `closure_N` in the function body.
 //
 // Returns the total number of variables renamed across all functions.
-pub fn rename_closures_from_definitions(all_ir: &mut BTreeMap<u32, Vec<Statement>>) -> usize {
-    let mut total = 0;
-    let mut keys: Vec<_> = all_ir.keys().copied().collect();
-    keys.sort();
-    for key in keys {
-        if let Some(stmts) = all_ir.get_mut(&key) {
-            total += rename_closures_from_definitions_single(stmts);
+pub fn rename_closures_from_definitions(
+    all_ir: &mut BTreeMap<u32, Vec<Statement>>,
+    closure_ctx: Option<&mut ClosureContext>,
+) -> usize {
+    let Some(ctx) = closure_ctx else {
+        return all_ir
+            .values_mut()
+            .map(|stmts| rename_closures_from_definitions_single(stmts))
+            .sum();
+    };
+    let mut table = SlotNames::build(all_ir, ctx);
+    let mut wanted: BTreeMap<Slot, String> = BTreeMap::new();
+    for (&func, stmts) in all_ir.iter() {
+        let mut inferred = BTreeMap::new();
+        scan_closure_defs(stmts, &mut inferred);
+        for (name, better) in inferred {
+            if let Some(slot) = table.slot(func, &name) {
+                wanted.entry(slot).or_insert(better);
+            }
         }
     }
-    total
+    table.rename(&wanted, all_ir, ctx)
 }
 
 fn rename_closures_from_definitions_single(stmts: &mut [Statement]) -> usize {
-    use std::collections::HashSet;
-
-    // Phase 1: Collect existing names to avoid collisions
-    let mut used_names: HashSet<String> = HashSet::new();
-    collect_existing_names(stmts, &mut used_names);
-
-    // Phase 2: Scan for closure_N definitions and infer names
-    let mut renames: BTreeMap<String, String> = BTreeMap::new();
-    scan_closure_defs(stmts, &mut renames, &mut used_names);
-
-    if renames.is_empty() {
+    let mut inferred = BTreeMap::new();
+    scan_closure_defs(stmts, &mut inferred);
+    if inferred.is_empty() {
         return 0;
     }
 
-    let count = renames.len();
+    let mut used_names = std::collections::HashSet::new();
+    collect_existing_names(stmts, &mut used_names);
+    let renames: BTreeMap<String, String> = inferred
+        .into_iter()
+        .map(|(name, better)| (name, make_unique_name(&better, &mut used_names)))
+        .collect();
     crate::analysis::naming::rename_variables_in_stmts(stmts, &renames);
-    count
+    renames.len()
 }
 
-fn scan_closure_defs(
-    stmts: &[Statement],
-    renames: &mut BTreeMap<String, String>,
-    used_names: &mut std::collections::HashSet<String>,
-) {
+// closure name -> the name its first telling definition suggests
+fn scan_closure_defs(stmts: &[Statement], inferred: &mut BTreeMap<String, String>) {
+    struct Defs<'a>(&'a mut BTreeMap<String, String>);
+    impl Defs<'_> {
+        fn record(&mut self, name: &str, value: &Expression) {
+            if is_closure_name(name) && !self.0.contains_key(name) {
+                if let Some(better) = infer_name_from_definition(value) {
+                    self.0.insert(name.to_string(), better);
+                }
+            }
+        }
+    }
+    impl<'b> Visitor<'b> for Defs<'_> {
+        fn visit_statement(&mut self, stmt: &'b Statement) {
+            match stmt {
+                Statement::Assign {
+                    target: AssignTarget::Binding(Binding::Variable(name)),
+                    value,
+                }
+                | Statement::Let { name, value, .. } => self.record(name, value),
+                _ => {}
+            }
+            self.walk_statement(stmt);
+        }
+    }
+    let mut defs = Defs(inferred);
     for stmt in stmts {
-        scan_closure_def_in_stmt(stmt, renames, used_names);
-    }
-}
-
-fn scan_closure_def_in_stmt(
-    stmt: &Statement,
-    renames: &mut BTreeMap<String, String>,
-    used_names: &mut std::collections::HashSet<String>,
-) {
-    match stmt {
-        Statement::Assign { target, value } => {
-            if let AssignTarget::Binding(Binding::Variable(name)) = target {
-                try_infer_closure_def(name, value, renames, used_names);
-            }
-        }
-        Statement::Let { name, value, .. } => {
-            try_infer_closure_def(name, value, renames, used_names);
-        }
-        Statement::If {
-            then_body,
-            else_body,
-            ..
-        } => {
-            scan_closure_defs(then_body, renames, used_names);
-            scan_closure_defs(else_body, renames, used_names);
-        }
-        Statement::While { body, .. }
-        | Statement::DoWhile { body, .. }
-        | Statement::For { body, .. }
-        | Statement::ForIn { body, .. }
-        | Statement::ForOf { body, .. } => {
-            scan_closure_defs(body, renames, used_names);
-        }
-        Statement::Block(inner) => {
-            scan_closure_defs(inner, renames, used_names);
-        }
-        Statement::TryCatch {
-            try_body,
-            catch_body,
-            finally_body,
-            ..
-        } => {
-            scan_closure_defs(try_body, renames, used_names);
-            scan_closure_defs(catch_body, renames, used_names);
-            scan_closure_defs(finally_body, renames, used_names);
-        }
-        Statement::Switch { cases, default, .. } => {
-            for (_, body) in cases {
-                scan_closure_defs(body, renames, used_names);
-            }
-            if let Some(d) = default {
-                scan_closure_defs(d, renames, used_names);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn try_infer_closure_def(
-    name: &str,
-    value: &Expression,
-    renames: &mut BTreeMap<String, String>,
-    used_names: &mut std::collections::HashSet<String>,
-) {
-    if !is_closure_name(name) || renames.contains_key(name) {
-        return;
-    }
-    if let Some(inferred) = infer_name_from_definition(value) {
-        let unique = make_unique_name(&inferred, used_names);
-        renames.insert(name.to_string(), unique);
+        defs.visit_statement(stmt);
     }
 }
 

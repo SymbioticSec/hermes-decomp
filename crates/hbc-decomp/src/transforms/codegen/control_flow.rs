@@ -161,6 +161,21 @@ impl Codegen {
         catch_body: &[Statement],
         finally_body: &[Statement],
     ) -> String {
+        // JavaScript forbids a bare `try { ... }` with neither `catch` nor
+        // `finally`. Wrap the body in a plain `{ ... }` block so lexical `let`
+        // declarations inside stay scoped and never collide with outer bindings.
+        let has_catch = !catch_body.is_empty() || catch_param.is_some();
+        let has_finally = !finally_body.is_empty();
+        if !has_catch && !has_finally {
+            let indent = self.current_indent();
+            let mut out = format!("{indent}{{\n");
+            self.indent_level += 1;
+            out.push_str(&self.generate_statements(try_body));
+            self.indent_level -= 1;
+            out.push_str(&format!("{indent}}}\n"));
+            return out;
+        }
+
         let indent = self.current_indent();
         let mut out = format!("{indent}try {{\n");
 
@@ -168,7 +183,7 @@ impl Codegen {
         out.push_str(&self.generate_statements(try_body));
         self.indent_level -= 1;
 
-        if !catch_body.is_empty() || catch_param.is_some() {
+        if has_catch {
             let raw_param = catch_param.unwrap_or("e");
             let param = sanitize_loop_var(raw_param, "err");
             out.push_str(&format!("{indent}}} catch ({param}) {{\n"));
@@ -182,7 +197,7 @@ impl Codegen {
             self.indent_level -= 1;
         }
 
-        if !finally_body.is_empty() {
+        if has_finally {
             out.push_str(&format!("{indent}}} finally {{\n"));
             self.indent_level += 1;
             out.push_str(&self.generate_statements(finally_body));

@@ -107,8 +107,14 @@ fn simplify_unary(op: UnaryOp, operand: Expression) -> Expression {
             (UnaryOp::Not, Constant::Bool(b)) => {
                 return Expression::constant(Constant::Bool(!b));
             }
+            // An integer has no negative zero, and `1 / -0` tells them apart.
+            (UnaryOp::Neg, Constant::Integer(0)) => {
+                return Expression::constant(Constant::Number(-0.0));
+            }
             (UnaryOp::Neg, Constant::Integer(i)) => {
-                return Expression::constant(Constant::Integer(-i));
+                if let Some(negated) = i.checked_neg() {
+                    return Expression::constant(Constant::Integer(negated));
+                }
             }
             _ => {}
         }
@@ -117,13 +123,17 @@ fn simplify_unary(op: UnaryOp, operand: Expression) -> Expression {
     Expression::unary(op, operand)
 }
 
+// Folds only what stays an integer: `1 / 2` is not 0, and a zero whose sign is
+// negative (`0 * -5`, `-4 % 2`) has no integer form.
 fn fold_int_binary(op: BinaryOp, l: i32, r: i32) -> Option<i32> {
     match op {
         BinaryOp::Add => l.checked_add(r),
         BinaryOp::Sub => l.checked_sub(r),
-        BinaryOp::Mul => l.checked_mul(r),
-        BinaryOp::Div if r != 0 => l.checked_div(r),
-        BinaryOp::Mod if r != 0 => l.checked_rem(r),
+        BinaryOp::Mul => l.checked_mul(r).filter(|&p| p != 0 || (l >= 0 && r >= 0)),
+        BinaryOp::Div if r != 0 && l.checked_rem(r) == Some(0) && (l != 0 || r > 0) => {
+            l.checked_div(r)
+        }
+        BinaryOp::Mod if r != 0 => l.checked_rem(r).filter(|&m| m != 0 || l >= 0),
         BinaryOp::BitAnd => Some(l & r),
         BinaryOp::BitOr => Some(l | r),
         BinaryOp::BitXor => Some(l ^ r),
@@ -156,6 +166,36 @@ mod tests {
         );
         let result = simplify_expr(expr);
         assert_eq!(result, Expression::constant(Constant::Integer(5)));
+    }
+
+    fn fold(op: BinaryOp, l: i32, r: i32) -> Option<i32> {
+        fold_int_binary(op, l, r)
+    }
+
+    #[test]
+    fn negating_zero_keeps_its_sign() {
+        let neg = |i| {
+            simplify_expr(Expression::unary(
+                UnaryOp::Neg,
+                Expression::constant(Constant::Integer(i)),
+            ))
+        };
+        assert_eq!(neg(0).to_string(), "-0");
+        assert_eq!(neg(5), Expression::constant(Constant::Integer(-5)));
+        // `-i32::MIN` does not fit an i32 and stays an expression.
+        assert!(matches!(neg(i32::MIN), Expression::Unary { .. }));
+    }
+
+    #[test]
+    fn a_result_that_is_not_an_integer_is_not_folded() {
+        assert_eq!(fold(BinaryOp::Div, 6, 3), Some(2));
+        assert_eq!(fold(BinaryOp::Div, 1, 2), None);
+        assert_eq!(fold(BinaryOp::Div, 0, -5), None);
+        assert_eq!(fold(BinaryOp::Div, i32::MIN, -1), None);
+        assert_eq!(fold(BinaryOp::Mul, 0, -5), None);
+        assert_eq!(fold(BinaryOp::Mul, 0, 5), Some(0));
+        assert_eq!(fold(BinaryOp::Mod, -4, 2), None);
+        assert_eq!(fold(BinaryOp::Mod, 4, 2), Some(0));
     }
 
     #[test]

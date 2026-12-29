@@ -13,7 +13,7 @@ mod opcodes_obj;
 mod opcodes_prop;
 mod opcodes_switch;
 
-pub use env_state::NESTED_ENV_LEVEL_BASE;
+pub use env_state::{NestedEnv, NESTED_ENV_LEVEL_BASE};
 pub use ir_builder::{IRBuilder, IRBuilderOptions};
 pub use opcodes_obj::EXTENDS_MARKER;
 
