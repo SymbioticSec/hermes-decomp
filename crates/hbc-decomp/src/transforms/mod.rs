@@ -6,10 +6,12 @@ mod codegen;
 pub mod data_flow;
 pub mod default_params;
 pub mod destructuring;
+mod effects;
 pub mod exports;
 mod generator;
 mod hoist_closures;
 mod inline;
+mod iterator_lower;
 pub mod logic_patterns;
 pub mod logic_simplify;
 mod module_hoist;
@@ -24,7 +26,6 @@ pub mod ssa;
 pub mod ternary_returns;
 mod var_kind;
 pub mod var_naming;
-mod iterator_lower;
 pub use iterator_lower::lower_iterator_protocol;
 pub mod worklet_source;
 
@@ -73,7 +74,9 @@ pub use ssa::transform_to_ssa;
 pub use ternary_returns::optimize_ternary_returns;
 pub use var_kind::promote_const_bindings;
 pub use var_naming::{
-    infer_variable_names, inherit_ancestor_closure_names, rename_closure_variables,
-    rename_closure_variables_cross_function, rename_closures_from_definitions, sync_capture_names,
+    captured_slot_names, infer_variable_names, inherit_ancestor_closure_names, name_closure_vars,
+    name_closure_vars_of, own_slot_names, rename_closure_variables,
+    rename_closure_variables_cross_function, rename_closures_from_definitions,
+    separate_param_names, unify_slot_names,
 };
 pub use worklet_source::collect_worklet_sources;

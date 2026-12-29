@@ -15,6 +15,15 @@ const MAX_INLINE_BODY_BYTES: usize = 1_200_000_000;
 // function is far smaller; anything past this is nesting that repeats.
 const MAX_INLINE_BODY_CHARS: usize = 32_000_000;
 
+// The low bits of a function header's flags, as every version since HBC 59 lays
+// them out: two for what the function may not be used for, then strict mode.
+const FLAG_PROHIBIT_MASK: u8 = 0b011;
+const FLAG_PROHIBIT_NONE: u8 = 0b010;
+const FLAG_STRICT_MODE: u8 = 0b100;
+
+// The first line of a function that starts strict code.
+pub(super) const STRICT_DIRECTIVE: &str = "  \"use strict\";\n";
+
 use crate::file::BytecodeFile;
 use crate::ir::Statement;
 use crate::transforms::{self, Codegen, CodegenOptions};
@@ -196,20 +205,16 @@ impl PipelineContext {
     // Precompute IPA-renamed, cleaned, and declaration-inserted statements for all
     // non-factory functions. Each function is prepared independently from read only
     // shared state, so fan the work out across cores.
-    // The names of a function's own environment slots, as the closure
-    // context resolved them: what its closures read them as.
+    // The names of a function's own environment slots that it has to declare
+    // even when no statement of it does.
     pub(super) fn own_env_slot_names(&self, func_id: u32) -> HashSet<String> {
-        let Some(ctx) = self.closure_ctx.as_ref() else {
+        let (Some(ctx), Some(stmts)) = (self.closure_ctx.as_ref(), self.all_ir.get(&func_id))
+        else {
             return HashSet::new();
         };
-        let Some(info) = ctx.function_closures.get(&func_id) else {
-            return HashSet::new();
-        };
-        info.slots
-            .keys()
-            .filter(|k| *k >> 24 == 0)
-            .map(|&k| info.get_slot_name(k))
-            .collect()
+        let none = HashSet::new();
+        let captured = self.captured_by_descendants.get(&func_id).unwrap_or(&none);
+        transforms::own_slot_names(func_id, stmts, captured, ctx)
     }
 
     // Names each function's nested functions read or write (see
@@ -320,6 +325,43 @@ impl PipelineContext {
             .collect()
     }
 
+    // Whether `func_id` is where strict code starts, so that its source has to say
+    // so: `this` is `undefined` in a plain strict call and the global object
+    // otherwise. What is nested in strict code or in a module is strict already.
+    pub(super) fn starts_strict_code(
+        &self,
+        file: &BytecodeFile,
+        func_id: u32,
+        params: &[String],
+    ) -> bool {
+        let flags = |id: u32| {
+            file.function_headers
+                .get(id as usize)
+                .map_or(0, |header| header.flags())
+        };
+        let is_entry = func_id == file.header.global_code_index;
+        if !can_say_strict(flags(func_id), is_entry, params)
+            || self.resolve_module_for_function(func_id).is_some()
+        {
+            return false;
+        }
+        let Some(ctx) = &self.closure_ctx else {
+            return true;
+        };
+        let mut seen = HashSet::from([func_id]);
+        let mut current = func_id;
+        while let Some(&parent) = ctx.parent_function.get(&current) {
+            if flags(parent) & FLAG_STRICT_MODE != 0 {
+                return false;
+            }
+            if !seen.insert(parent) {
+                break;
+            }
+            current = parent;
+        }
+        true
+    }
+
     // Render a single function body to its final source string, using
     // `existing_inline` for any nested function references.
     fn render_one_body(
@@ -355,6 +397,12 @@ impl PipelineContext {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let directive = self.starts_strict_code(file, func_id, params);
+            let body_trimmed = if directive {
+                format!("{STRICT_DIRECTIVE}{body_trimmed}")
+            } else {
+                body_trimmed
+            };
 
             // Get function properties (is_arrow, etc.) from closure context and bytecode header
             let is_async = self
@@ -392,7 +440,7 @@ impl PipelineContext {
 
             let rendered = if is_arrow && (func_name.is_none() || uses_super) {
                 // Arrow function rendering
-                if body_stmts.len() == 1 {
+                if body_stmts.len() == 1 && !directive {
                     if let Statement::Return(Some(expr)) = &body_stmts[0] {
                         // Concise arrow: (params) => expr
                         let expr_str =
@@ -438,62 +486,31 @@ impl PipelineContext {
             .unwrap_or_default()
     }
 
-    // Top-down: names(fn) = names(parent) ∪ slot names of parent. One pass, O(n).
+    // The names each function uses for slots of the functions around it. Only
+    // those are bound outside: a local that happens to be called like some slot
+    // further up is still declared where it is written.
     pub(in crate::pipeline) fn precompute_ancestor_env_slot_names(
         &self,
     ) -> BTreeMap<u32, HashSet<String>> {
-        let Some(ctx) = self.closure_ctx.as_ref() else {
-            return BTreeMap::new();
-        };
-
-        let mut own: BTreeMap<u32, HashSet<String>> = BTreeMap::new();
-        for (&fid, info) in &ctx.function_closures {
-            let mut names = HashSet::new();
-            for &key in info.slots.keys() {
-                names.insert(info.get_slot_name(key));
-            }
-            own.insert(fid, names);
+        match self.closure_ctx.as_ref() {
+            Some(ctx) => transforms::captured_slot_names(&self.all_ir, ctx),
+            None => BTreeMap::new(),
         }
-
-        let mut memo: BTreeMap<u32, HashSet<String>> = BTreeMap::new();
-        let mut visiting = HashSet::new();
-        for &id in self.all_ir.keys() {
-            fill_ancestor_env_slots(id, &ctx.parent_function, &own, &mut memo, &mut visiting);
-        }
-        memo
     }
-}
-
-fn fill_ancestor_env_slots(
-    id: u32,
-    parent_of: &BTreeMap<u32, u32>,
-    own: &BTreeMap<u32, HashSet<String>>,
-    memo: &mut BTreeMap<u32, HashSet<String>>,
-    visiting: &mut HashSet<u32>,
-) {
-    if memo.contains_key(&id) {
-        return;
-    }
-    if !visiting.insert(id) {
-        memo.insert(id, HashSet::new());
-        return;
-    }
-    if let Some(&parent) = parent_of.get(&id) {
-        fill_ancestor_env_slots(parent, parent_of, own, memo, visiting);
-        let mut set = memo.get(&parent).cloned().unwrap_or_default();
-        if let Some(parent_own) = own.get(&parent) {
-            set.extend(parent_own.iter().cloned());
-        }
-        memo.insert(id, set);
-    } else {
-        memo.insert(id, HashSet::new());
-    }
-    visiting.remove(&id);
 }
 
 // Collect the ids of every function referenced by id (`Expression::Function { id }`)
 // anywhere in `stmts`. These are the direct inline-body dependencies of the owning
 // function: it re-renders when one of their rendered bodies changes.
+// Whether a function is strict and may hold the directive that makes it so. Only
+// the entry function and plain functions do: the methods of a class are strict
+// without one. The directive is an error next to a default, a rest or a pattern.
+fn can_say_strict(flags: u8, is_entry: bool, params: &[String]) -> bool {
+    flags & FLAG_STRICT_MODE != 0
+        && (is_entry || flags & FLAG_PROHIBIT_MASK == FLAG_PROHIBIT_NONE)
+        && params.iter().all(|p| crate::util::is_valid_identifier(p))
+}
+
 fn count_body_holes(bodies: &BTreeMap<u32, String>) -> usize {
     bodies
         .values()
@@ -670,5 +687,26 @@ fn target_uses_this(target: &crate::ir::AssignTarget) -> bool {
         AssignTarget::Member { object, .. } => expr_uses_this(object),
         AssignTarget::Index { object, key } => expr_uses_this(object) || expr_uses_this(key),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_strict_function_says_so() {
+        // Flags as hermesc writes them for HBC 96 and 98.
+        let (sloppy, strict, arrow, class) = (0b010, 0b110, 0b101, 0b100);
+        let params = [String::from("a")];
+        assert!(can_say_strict(strict, false, &params));
+        assert!(!can_say_strict(sloppy, false, &params));
+        assert!(!can_say_strict(arrow, false, &params));
+        assert!(!can_say_strict(class, false, &params));
+        assert!(can_say_strict(class, true, &[]), "the entry function");
+        for pattern in ["...rest", "a = 1", "{ a }"] {
+            let params = [String::from(pattern)];
+            assert!(!can_say_strict(strict, false, &params), "{pattern}");
+        }
     }
 }

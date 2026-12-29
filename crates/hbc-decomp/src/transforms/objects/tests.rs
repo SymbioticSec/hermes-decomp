@@ -306,3 +306,154 @@ fn does_not_fold_non_placeholder_numeric_key() {
     fold_slot_index_fills(&mut stmts);
     assert_eq!(stmts.len(), 2, "non-placeholder must stay: {stmts:?}");
 }
+
+fn put(object: u32, key: &str, value: Expression) -> Statement {
+    Statement::Assign {
+        target: AssignTarget::Member {
+            object: Expression::register(object),
+            property: key.into(),
+        },
+        value,
+    }
+}
+
+fn empty_object(reg: u32) -> Statement {
+    Statement::assign_reg(reg, Expression::Object { properties: vec![] })
+}
+
+fn int(n: i32) -> Expression {
+    Expression::constant(Constant::Integer(n))
+}
+
+fn text(stmts: &[Statement]) -> String {
+    stmts.iter().map(|s| format!("{s}\n")).collect()
+}
+
+// The object literal a statement holds, as `key = value` pairs.
+fn literal(stmt: &Statement) -> &[ObjectProperty] {
+    match stmt {
+        Statement::Assign {
+            value: Expression::Object { properties },
+            ..
+        }
+        | Statement::Return(Some(Expression::Object { properties })) => properties,
+        other => panic!("expected an object literal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_literal_is_built_after_the_values_it_uses() {
+    // r0 = {}; r1 = Array.prototype.slice; r0.c = r1; return f(r0, r1)
+    let slice = themes("slice");
+    let mut stmts = vec![
+        empty_object(0),
+        put(0, "t", Expression::Value(Value::Parameter(0))),
+        Statement::assign_reg(1, slice.clone()),
+        put(0, "c", Expression::register(1)),
+        Statement::Return(Some(Expression::call(
+            themes("f"),
+            vec![Expression::register(0), Expression::register(1)],
+        ))),
+    ];
+    transform_object_literals(&mut stmts);
+    assert_eq!(stmts.len(), 3, "{}", text(&stmts));
+    assert_eq!(stmts[0], Statement::assign_reg(1, slice));
+    assert_eq!(literal(&stmts[1]).len(), 2);
+}
+
+#[test]
+fn nested_literals_are_rebuilt_from_the_inside_out() {
+    // Hermes creates them outermost first and fills them innermost first.
+    let mut stmts = vec![
+        empty_object(4),
+        empty_object(0),
+        empty_object(1),
+        put(1, "c", int(42)),
+        put(0, "b", Expression::register(1)),
+        put(4, "a", Expression::register(0)),
+        Statement::Return(Some(Expression::register(4))),
+    ];
+    transform_object_literals(&mut stmts);
+    assert_eq!(stmts.len(), 1, "{}", text(&stmts));
+    let Expression::Object { properties } = &literal(&stmts[0])[0].value else {
+        panic!("expected `a` to be an object: {}", text(&stmts));
+    };
+    assert!(matches!(&properties[0].value, Expression::Object { .. }));
+}
+
+#[test]
+fn a_store_does_not_join_the_literal_over_a_change_of_its_value() {
+    // r0 = {}; r0.a = r1; r1 = 2; r0.b = r1
+    let mut stmts = vec![
+        empty_object(0),
+        put(0, "a", Expression::register(1)),
+        Statement::assign_reg(1, int(2)),
+        put(0, "b", Expression::register(1)),
+    ];
+    transform_object_literals(&mut stmts);
+    assert_eq!(stmts.len(), 3, "{}", text(&stmts));
+    assert_eq!(literal(&stmts[0]).len(), 1);
+    assert_eq!(stmts[2], put(0, "b", Expression::register(1)));
+}
+
+#[test]
+fn a_constructor_call_is_not_an_object_literal() {
+    let construct = Expression::New {
+        callee: Box::new(themes("Foo")),
+        arguments: vec![],
+    };
+    let mut stmts = vec![
+        Statement::assign_reg(0, construct),
+        put(0, "a", int(1)),
+        Statement::Return(Some(Expression::register(0))),
+    ];
+    let before = stmts.clone();
+    transform_object_literals(&mut stmts);
+    assert_eq!(stmts, before);
+}
+
+#[test]
+fn a_literal_does_not_move_into_a_loop() {
+    let mut stmts = vec![
+        empty_object(0),
+        put(0, "a", int(1)),
+        Statement::While {
+            condition: Expression::Value(Value::Parameter(0)),
+            body: vec![Statement::Expr(Expression::call(
+                themes("push"),
+                vec![Expression::register(0)],
+            ))],
+        },
+    ];
+    transform_object_literals(&mut stmts);
+    assert_eq!(stmts.len(), 2, "{}", text(&stmts));
+}
+
+#[test]
+fn a_fill_does_not_move_over_a_store_it_depends_on() {
+    // obj = {a: null}; Themes.X = 1; obj[0] = Themes.X
+    let object = Expression::Object {
+        properties: vec![ObjectProperty {
+            key: PropertyKey::Ident("a".into()),
+            value: null(),
+        }],
+    };
+    let store = Statement::Assign {
+        target: AssignTarget::Member {
+            object: Expression::Value(Value::Binding(Binding::Variable("Themes".into()))),
+            property: "X".into(),
+        },
+        value: int(1),
+    };
+    let mut stmts = vec![
+        Statement::Let {
+            name: "obj".into(),
+            value: object,
+            kind: VarKind::Let,
+        },
+        store,
+        index_assign("obj", 0, themes("X")),
+    ];
+    fold_slot_index_fills(&mut stmts);
+    assert_eq!(stmts.len(), 3, "{}", text(&stmts));
+}

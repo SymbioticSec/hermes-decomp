@@ -90,6 +90,8 @@ pub fn hoist_repeated_closures(
     // scope -> names this pass already gave out there. Three different
     // helpers all named `T` must not all become `T2`.
     let mut planned: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    // (function id, holder) pairs whose sites keep their own copy.
+    let mut embedded: BTreeSet<(u32, u32)> = BTreeSet::new();
     for (&fid, found) in &sites {
         if factories.contains_key(&fid) {
             continue;
@@ -131,13 +133,15 @@ pub fn hoist_repeated_closures(
         // A hoisted declaration must not leave behind a function whose
         // locals the closure captures. Between each holder and the scope
         // that declares it, no function on the way may bind a free name of
-        // the closure. A cycle keeps its hoist regardless: embedding it never
-        // ends, and a broken capture is the lesser evil there.
+        // the closure: the sites in such a holder keep their own copy, and the
+        // others still share one. lodash creates one helper at 56 sites, 6 of
+        // them out of reach. A cycle keeps its hoist regardless: embedding it
+        // never ends, and a broken capture is the lesser evil there.
         if !cyclic {
             let free = free_memo.get(&fid).cloned().unwrap_or_default();
-            let captures_on_the_way = found.iter().any(|site| {
+            let captures_on_the_way = |holder: u32| {
                 scopes.iter().any(|&scope| {
-                    let mut cur = site.holder;
+                    let mut cur = holder;
                     let mut hops = 0;
                     while cur != scope && hops < 64 {
                         if bound_of
@@ -154,10 +158,21 @@ pub fn hoist_repeated_closures(
                     }
                     false
                 })
-            });
-            if captures_on_the_way {
+            };
+            let apart: BTreeSet<u32> = holders
+                .iter()
+                .copied()
+                .filter(|h| captures_on_the_way(*h))
+                .collect();
+            let shared: Vec<&Site> = found
+                .iter()
+                .filter(|s| !apart.contains(&s.holder))
+                .collect();
+            let named_iife = shape.name.is_some() && shared.iter().any(|s| s.iife);
+            if shared.len() < 2 && !named_iife {
                 continue;
             }
+            embedded.extend(apart.into_iter().map(|h| (fid, h)));
         }
         let base = shape
             .name
@@ -196,7 +211,9 @@ pub fn hoist_repeated_closures(
         for (&fid, found) in &sites {
             if let Some((_, name)) = plan.get(&fid) {
                 for s in found {
-                    m.entry(s.holder).or_default().insert(fid, name.clone());
+                    if !embedded.contains(&(fid, s.holder)) {
+                        m.entry(s.holder).or_default().insert(fid, name.clone());
+                    }
                 }
             }
         }
@@ -515,10 +532,20 @@ impl Collect<'_> {
 impl<'b> Visitor<'b> for Collect<'_> {
     // A class body is its own declaration of every method it holds; the
     // constructor seen there is not a site to hoist, and a hoisted copy of it
-    // would bind the class name a second time.
+    // would bind the class name a second time. The closures a member's value or
+    // body creates are ordinary sites.
     fn visit_statement(&mut self, s: &'b Statement) {
-        if !matches!(s, Statement::Class { .. }) {
+        let Statement::Class { methods, .. } = s else {
             self.walk_statement(s);
+            return;
+        };
+        for method in methods {
+            if !matches!(method.value, Expression::Function { .. }) {
+                self.visit_expression(&method.value);
+            }
+            for stmt in method.body.iter().flatten() {
+                self.visit_statement(stmt);
+            }
         }
     }
     fn visit_expression(&mut self, e: &'b Expression) {
@@ -543,8 +570,17 @@ struct Replace<'a> {
 
 impl MutVisitor for Replace<'_> {
     fn visit_statement(&mut self, s: &mut Statement) {
-        if !matches!(s, Statement::Class { .. }) {
+        let Statement::Class { methods, .. } = s else {
             self.walk_statement(s);
+            return;
+        };
+        for method in methods {
+            if !matches!(method.value, Expression::Function { .. }) {
+                self.visit_expression(&mut method.value);
+            }
+            for stmt in method.body.iter_mut().flatten() {
+                self.visit_statement(stmt);
+            }
         }
     }
     fn visit_expression(&mut self, e: &mut Expression) {
@@ -700,6 +736,69 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["T".to_string(), "T2".to_string()]);
+    }
+
+    #[test]
+    fn one_holder_out_of_reach_does_not_stop_the_others_from_sharing() {
+        // F9 reads `start`, which F3 binds itself and F1, F2 do not.
+        let start = || Expression::Value(Value::Binding(Binding::Variable("start".into())));
+        let mut all_ir = BTreeMap::new();
+        all_ir.insert(1, vec![Statement::Expr(func(9, "rest"))]);
+        all_ir.insert(2, vec![Statement::Expr(func(9, "rest"))]);
+        all_ir.insert(
+            3,
+            vec![
+                Statement::Let {
+                    name: "start".into(),
+                    value: Expression::constant(Constant::Integer(0)),
+                    kind: VarKind::Let,
+                },
+                Statement::Expr(func(9, "rest")),
+            ],
+        );
+        all_ir.insert(9, vec![Statement::Return(Some(start()))]);
+        let parent_of: BTreeMap<u32, u32> = [(2, 1), (3, 1), (9, 1)].into_iter().collect();
+        assert_eq!(
+            hoist_repeated_closures(&mut all_ir, &parent_of, &BTreeMap::new()),
+            1
+        );
+        let creations = |id: u32| {
+            format!("{:?}", all_ir[&id])
+                .matches("FunctionId(9)")
+                .count()
+        };
+        assert_eq!([creations(1), creations(2), creations(3)], [1, 0, 1]);
+    }
+
+    #[test]
+    fn closures_created_inside_class_members_share_the_declaration() {
+        let member = |name: &str| crate::ir::ClassMethod {
+            key: name.into(),
+            value: Expression::call(
+                Expression::Value(Value::Binding(Binding::Variable("wrap".into()))),
+                vec![func(9, "helper")],
+            ),
+            body: None,
+            is_static: true,
+            kind: crate::ir::MethodKind::Method,
+            params: vec![],
+        };
+        let mut all_ir = BTreeMap::new();
+        all_ir.insert(
+            1,
+            vec![Statement::Class {
+                name: "A".into(),
+                super_class: None,
+                constructor: None,
+                methods: vec![member("a"), member("b")],
+            }],
+        );
+        hoist_repeated_closures(&mut all_ir, &BTreeMap::new(), &BTreeMap::new());
+        assert!(matches!(&all_ir[&1][0], Statement::Let { name, .. } if name == "helper"));
+        assert_eq!(
+            format!("{:?}", all_ir[&1]).matches("FunctionId(9)").count(),
+            1
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::ir::{
     map_nested_bodies_mut, AssignTarget, Binding, Expression, ObjectProperty, PropertyKey,
     Statement, Value, VarKind,
 };
+use crate::transforms::effects::Effects;
 
 // === Object literal folding pass ===
 // Folds `obj = {}; obj.a = 1; obj.b = 2;` -> `obj = { a: 1, b: 2 }`
@@ -47,13 +48,17 @@ pub fn fold_object_literals(stmts: Vec<Statement>) -> Vec<Statement> {
                     {
                         break;
                     }
-                    // Don't fold if value references the object itself (e.g. obj.constructor = obj)
-                    if expr_references_var(value, &obj_name) {
+                    // Don't fold if value references the object itself (e.g. obj.constructor = obj).
+                    // A store to `__proto__` sets the prototype, a literal key would not.
+                    if expr_references_var(value, &obj_name) || property == "__proto__" {
                         break;
                     }
                     // Check if property already exists -- if so, replace its value
                     let key = PropertyKey::Ident(property.clone());
                     if let Some(existing) = properties.iter_mut().find(|p| p.key == key) {
+                        if existing.value.has_side_effects() || value.has_side_effects() {
+                            break;
+                        }
                         existing.value = value.clone();
                     } else {
                         properties.push(ObjectProperty {
@@ -102,47 +107,10 @@ fn fold_object_literals_recurse(stmt: &mut Statement) {
 
 // Check if an expression references a specific variable name.
 fn expr_references_var(expr: &Expression, var_name: &str) -> bool {
-    match expr {
-        Expression::Value(Value::Binding(Binding::Variable(name))) => name == var_name,
-        Expression::Binary { left, right, .. } => {
-            expr_references_var(left, var_name) || expr_references_var(right, var_name)
-        }
-        Expression::Unary { operand, .. } => expr_references_var(operand, var_name),
-        Expression::Call { callee, arguments } => {
-            expr_references_var(callee, var_name)
-                || arguments.iter().any(|a| expr_references_var(a, var_name))
-        }
-        Expression::New { callee, arguments } => {
-            expr_references_var(callee, var_name)
-                || arguments.iter().any(|a| expr_references_var(a, var_name))
-        }
-        Expression::Member { object, .. } => expr_references_var(object, var_name),
-        Expression::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            expr_references_var(condition, var_name)
-                || expr_references_var(then_expr, var_name)
-                || expr_references_var(else_expr, var_name)
-        }
-        Expression::Array { elements } => elements
-            .iter()
-            .flatten()
-            .any(|e| expr_references_var(e, var_name)),
-        Expression::Object { properties } => properties
-            .iter()
-            .any(|p| expr_references_var(&p.value, var_name)),
-        Expression::Assignment { target, value } => {
-            let mut hit = false;
-            crate::ir::for_each_target_expression(target, &mut |e| {
-                hit |= expr_references_var(e, var_name)
-            });
-            hit || expr_references_var(value, var_name)
-        }
-        Expression::Spread(inner) => expr_references_var(inner, var_name),
-        _ => false,
-    }
+    Effects::of_expr(expr)
+        .reads
+        .iter()
+        .any(|b| matches!(b, Binding::Variable(name) if name == var_name))
 }
 
 // === Array literal folding pass ===

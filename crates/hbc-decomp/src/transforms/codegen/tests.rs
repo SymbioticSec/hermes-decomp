@@ -457,6 +457,9 @@ fn chained_global_alias_binding_is_kept() {
         optional: false,
     };
     assert!(Codegen::is_global_alias_def("JSON", &direct));
+    // `counter` may change after the binding took its value.
+    let own = Expression::member(Expression::Value(Value::Global), "counter");
+    assert!(!Codegen::is_global_alias_def("counter", &own));
 }
 
 #[test]
@@ -470,4 +473,134 @@ fn test_inc_dec_print_as_update_not_plus_one() {
     let out = codegen.generate_statements(&[inc, dec]);
     assert!(out.contains("let a = ++r0;"), "{out}");
     assert!(out.contains("let b = --r0;"), "{out}");
+}
+
+fn named(n: &str) -> Expression {
+    Expression::Value(crate::ir::Value::Binding(crate::ir::Binding::Variable(
+        n.into(),
+    )))
+}
+
+fn render(e: &Expression) -> String {
+    Codegen::new(CodegenOptions::new()).generate_expr(e)
+}
+
+#[test]
+fn a_unary_operator_groups_its_compound_operand() {
+    use crate::ir::{BinaryOp, UnaryOp};
+    let sum = || Expression::binary(BinaryOp::Add, named("a"), named("b"));
+    assert_eq!(render(&Expression::unary(UnaryOp::Neg, sum())), "-(a + b)");
+    assert_eq!(
+        render(&Expression::unary(UnaryOp::TypeOf, sum())),
+        "typeof (a + b)"
+    );
+    let or = Expression::binary(BinaryOp::LogicalOr, named("a"), named("b"));
+    assert_eq!(
+        render(&Expression::unary(UnaryOp::Void, or)),
+        "void (a || b)"
+    );
+    assert_eq!(
+        render(&Expression::unary(UnaryOp::TypeOf, named("a"))),
+        "typeof a"
+    );
+}
+
+#[test]
+fn the_base_of_an_exponent_is_never_a_bare_unary() {
+    use crate::ir::{BinaryOp, UnaryOp};
+    let two = || Expression::constant(Constant::Integer(2));
+    let pow = |base| render(&Expression::binary(BinaryOp::Exp, base, two()));
+    assert_eq!(
+        pow(Expression::unary(UnaryOp::Neg, named("a"))),
+        "(-a) ** 2"
+    );
+    assert_eq!(
+        pow(Expression::unary(UnaryOp::TypeOf, named("a"))),
+        "(typeof a) ** 2"
+    );
+    assert_eq!(
+        pow(Expression::constant(Constant::Integer(-1))),
+        "(-1) ** 2"
+    );
+    assert_eq!(pow(named("a")), "a ** 2");
+    let negative_power = Expression::binary(
+        BinaryOp::Exp,
+        named("a"),
+        Expression::unary(UnaryOp::Neg, named("b")),
+    );
+    assert_eq!(render(&negative_power), "a ** -b");
+}
+
+#[test]
+fn nullish_never_mixes_with_and_or_unparenthesized() {
+    use crate::ir::BinaryOp;
+    let or = || Expression::binary(BinaryOp::LogicalOr, named("b"), named("c"));
+    let nullish = |l, r| Expression::binary(BinaryOp::NullishCoalesce, l, r);
+    assert_eq!(render(&nullish(named("a"), or())), "a ?? (b || c)");
+    assert_eq!(render(&nullish(or(), named("a"))), "(b || c) ?? a");
+}
+
+#[test]
+fn negative_zero_is_printed_with_its_sign() {
+    assert_eq!(render(&Expression::constant(Constant::Number(-0.0))), "-0");
+    assert_eq!(render(&Expression::constant(Constant::Number(0.0))), "0");
+}
+
+#[test]
+fn jsx_strings_that_need_an_escape_go_in_braces() {
+    let element = |value: &str| {
+        render(&Expression::JSXElement {
+            tag: "a".into(),
+            attributes: vec![(
+                "t".to_string(),
+                Expression::constant(Constant::String(value.into())),
+            )],
+            children: vec![],
+        })
+    };
+    assert_eq!(element("plain é"), "<a t=\"plain é\" />");
+    assert_eq!(element("say \"hi\""), "<a t={\"say \\\"hi\\\"\"} />");
+    assert_eq!(element("a\\b"), "<a t={\"a\\\\b\"} />");
+    assert_eq!(element("a\nb"), "<a t={\"a\\nb\"} />");
+    assert_eq!(element("&amp;"), "<a t={\"&amp;\"} />");
+}
+
+#[test]
+fn a_proto_property_is_written_with_a_computed_key() {
+    // `{ __proto__: 5 }` would set the prototype instead of defining a property.
+    let codegen = Codegen::new(CodegenOptions::new());
+    for key in [
+        crate::ir::PropertyKey::Ident("__proto__".into()),
+        crate::ir::PropertyKey::Computed(Box::new(Expression::constant(Constant::String(
+            "__proto__".into(),
+        )))),
+    ] {
+        let object = Expression::Object {
+            properties: vec![crate::ir::ObjectProperty {
+                key,
+                value: Expression::constant(Constant::Integer(5)),
+            }],
+        };
+        assert_eq!(codegen.generate_expr(&object), "{ [\"__proto__\"]: 5 }");
+    }
+}
+
+#[test]
+fn a_label_is_printed_in_front_of_what_a_jump_leaves() {
+    let label = |l: &str| Statement::Comment(format!("{l}:"));
+    let leave = |l: &str| Statement::Break(Some(l.to_string()));
+    let mut codegen = Codegen::new(CodegenOptions::new());
+    let out = codegen.generate_statements(&[
+        label("block0"),
+        Statement::Block(vec![
+            label("label0"),
+            Statement::While {
+                condition: named("c"),
+                body: vec![leave("block0")],
+            },
+        ]),
+    ]);
+    assert!(out.starts_with("block0:\n"), "{out}");
+    assert!(out.contains("break block0;"), "{out}");
+    assert!(!out.contains("label0:"), "nothing jumps to it: {out}");
 }

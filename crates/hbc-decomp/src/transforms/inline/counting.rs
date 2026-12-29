@@ -62,7 +62,10 @@ pub(super) fn substitute_vars_in_expr(
 }
 
 // Substitute inside a whole statement, nested bodies included.
-pub(super) fn substitute_vars_in_stmt(stmt: &mut Statement, pending: &BTreeMap<String, Expression>) {
+pub(super) fn substitute_vars_in_stmt(
+    stmt: &mut Statement,
+    pending: &BTreeMap<String, Expression>,
+) {
     let mut substitutor = VarSubstitutor { pending };
     substitutor.visit_statement(stmt);
 }

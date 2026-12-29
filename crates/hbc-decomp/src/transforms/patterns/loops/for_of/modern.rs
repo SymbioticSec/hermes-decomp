@@ -1,6 +1,8 @@
 use super::{is_iterator_call, unwrap_iterator_body};
 use crate::analysis::rename_registers;
-use crate::ir::utils::{expr_uses_register, for_each_nested_body, map_nested_bodies, stmt_uses_register};
+use crate::ir::utils::{
+    expr_uses_register, for_each_nested_body, map_nested_bodies, stmt_uses_register,
+};
 use crate::ir::{AssignTarget, Binding, Expression, PropertyKey, Statement, Value};
 use std::collections::BTreeMap;
 
@@ -292,15 +294,24 @@ fn stmt_reads_register_deep(stmt: &Statement, reg: u32) -> bool {
             update,
             ..
         } => {
-            init.as_deref().is_some_and(|s| stmt_reads_register_deep(s, reg))
-                || condition.as_ref().is_some_and(|c| expr_uses_register(c, reg))
-                || update.as_deref().is_some_and(|s| stmt_reads_register_deep(s, reg))
+            init.as_deref()
+                .is_some_and(|s| stmt_reads_register_deep(s, reg))
+                || condition
+                    .as_ref()
+                    .is_some_and(|c| expr_uses_register(c, reg))
+                || update
+                    .as_deref()
+                    .is_some_and(|s| stmt_reads_register_deep(s, reg))
         }
         Statement::ForOf { iterable, .. } => expr_uses_register(iterable, reg),
         Statement::ForIn { object, .. } => expr_uses_register(object, reg),
         Statement::Let { value, .. } => expr_uses_register(value, reg),
         Statement::DoWhile { condition, .. } => expr_uses_register(condition, reg),
-        Statement::Switch { discriminant, cases, .. } => {
+        Statement::Switch {
+            discriminant,
+            cases,
+            ..
+        } => {
             expr_uses_register(discriminant, reg)
                 || cases.iter().any(|(c, _)| expr_uses_register(c, reg))
         }

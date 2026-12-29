@@ -413,7 +413,12 @@ fn collect_elements(
             },
         };
         *slot = Some(bound);
-        extra.extend(holders.into_iter().filter(|&r| r != bound).map(|r| (r, bound)));
+        extra.extend(
+            holders
+                .into_iter()
+                .filter(|&r| r != bound)
+                .map(|r| (r, bound)),
+        );
     }
     (elements, extra)
 }

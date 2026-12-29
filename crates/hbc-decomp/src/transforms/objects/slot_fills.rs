@@ -1,7 +1,8 @@
-use super::is_reg_used;
+use super::drop_marked;
 use crate::ir::{
     stmt_has_side_effects, AssignTarget, Binding, Expression, ObjectProperty, Statement, Value,
 };
+use crate::transforms::effects::Effects;
 
 // Fold `obj = { k0:v0, k1:<placeholder>, ... }; obj[N] = val` (a slot-index
 // fill from PutOwnBySlotIdx) into the literal's Nth property. Only replaces a
@@ -17,76 +18,16 @@ use crate::ir::{
 // separate statements, but they are still renamed to their key by
 // `rewrite_slot_index_names`, which does recurse.
 pub fn fold_slot_index_fills(statements: &mut Vec<Statement>) {
-    fold_slot_index_fills_here(statements);
-}
-
-pub(super) fn fold_slot_index_fills_here(statements: &mut Vec<Statement>) {
-    // Mark consumed fills and drop them all in one pass. Removing each fill inside
-    // the loop shifts the tail on every fill, which is O(n^2) on a large function.
-    let mut consumed = vec![false; statements.len()];
-    let mut i = 0;
-    while i < statements.len() {
-        let Some((obj, prop_count)) = object_literal_def(&statements[i]) else {
-            i += 1;
-            continue;
-        };
-
-        // Registers/variables defined AFTER the object literal while scanning
-        // forward. A fill value that references one of these was produced later, so
-        // hoisting it into the literal (which evaluates at the object's construction
-        // point) would read it before it exists and changes behaviour. Such a
-        // forward-referencing fill is left in place instead of folded.
-        let mut defined_after_regs: Vec<u32> = Vec::new();
-        let mut defined_after_vars: Vec<String> = Vec::new();
-
-        let mut j = i + 1;
-        while j < statements.len() {
-            if let Some((slot, val)) = slot_index_fill(&statements[j], &obj, prop_count) {
-                if val_refs_forward(&val, &defined_after_regs, &defined_after_vars) {
-                    // Forward reference: leave this one fill in place (it assigns the
-                    // slot after its value exists) but keep folding the object's other
-                    // slots, whose clean literal values can still be hoisted safely.
-                    j += 1;
-                    continue;
-                }
-                if let Some(properties) = object_properties_mut(&mut statements[i]) {
-                    if is_placeholder(&properties[slot].value) {
-                        properties[slot].value = val;
-                        consumed[j] = true;
-                        record_defs(
-                            &statements[j],
-                            &mut defined_after_regs,
-                            &mut defined_after_vars,
-                        );
-                        j += 1;
-                        continue;
-                    }
-                }
-                break;
-            } else if obj_reassigned(&statements[j], &obj)
-                || obj_used(&statements[j], &obj)
-                || stmt_has_side_effects(&statements[j])
-            {
-                break;
-            }
-            record_defs(
-                &statements[j],
-                &mut defined_after_regs,
-                &mut defined_after_vars,
-            );
-            j += 1;
-        }
-        i += 1;
-    }
-    if consumed.iter().any(|&c| c) {
-        let mut idx = 0;
-        statements.retain(|_| {
-            let keep = !consumed[idx];
-            idx += 1;
-            keep
-        });
-    }
-    fold_named_placeholder_fills_here(statements);
+    fold_fills(statements, |stmt, obj, properties| {
+        slot_index_fill(stmt, obj, properties.len())
+    });
+    // `obj = { url: null, body: null }; obj.body = val` after slot-index fills
+    // have already become named members.
+    fold_fills(statements, |stmt, obj, properties| {
+        let (name, value) = named_member_fill(stmt, obj)?;
+        let slot = properties.iter().position(|p| prop_key_is(&p.key, &name))?;
+        Some((slot, value))
+    });
     // Fills we could not hoist (forward-ref values, or an `if` between slots)
     // still use a slot index. Rewrite `obj[N] = val` to `obj.key = val` from
     // the literal's Nth property name so the output matches the shape instead
@@ -94,64 +35,70 @@ pub(super) fn fold_slot_index_fills_here(statements: &mut Vec<Statement>) {
     rewrite_slot_index_names(statements);
 }
 
-// `obj = { url: null, body: null }; obj.body = val` after slot-index fills have
-// already become named members. Fold the placeholder property into the literal.
-fn fold_named_placeholder_fills_here(statements: &mut Vec<Statement>) {
+// Move the value of each fill of a placeholder property into the literal, which
+// evaluates it earlier: a value that depends on something computed in between
+// (`obj = {a: null}; config = {}; obj[0] = config`) stays a separate store.
+fn fold_fills(
+    statements: &mut Vec<Statement>,
+    fill_of: impl Fn(&Statement, &ObjRef, &[ObjectProperty]) -> Option<(usize, Expression)>,
+) {
+    // Mark consumed fills and drop them all in one pass. Removing each fill inside
+    // the loop shifts the tail on every fill, which is O(n^2) on a large function.
     let mut consumed = vec![false; statements.len()];
-    let mut i = 0;
-    while i < statements.len() {
-        let Some((obj, _)) = object_literal_def(&statements[i]) else {
-            i += 1;
+    for i in 0..statements.len() {
+        let Some(obj) = object_literal_def(&statements[i]) else {
             continue;
         };
-        let mut defined_after_vars: Vec<String> = Vec::new();
-        let mut defined_after_regs: Vec<u32> = Vec::new();
-        let mut j = i + 1;
-        while j < statements.len() {
-            if let Some((prop, val)) = named_member_fill(&statements[j], &obj) {
-                if val_refs_forward(&val, &defined_after_regs, &defined_after_vars) {
-                    j += 1;
+        let object = obj.binding();
+        // What runs between the literal and the fill being looked at.
+        let mut crossed = Effects::default();
+        // The values already moved, by slot: the literal evaluates its
+        // properties in slot order, whatever the order of the fills was.
+        let mut folded: Vec<(usize, Effects)> = Vec::new();
+        // The slots whose fill stayed where it was.
+        let mut left: Vec<usize> = Vec::new();
+        for j in i + 1..statements.len() {
+            if consumed[j] {
+                continue;
+            }
+            let fill = object_properties(&statements[i])
+                .and_then(|properties| fill_of(&statements[j], &obj, properties));
+            if let Some((slot, value)) = fill {
+                let effects = Effects::of_expr(&value);
+                if effects.reads.contains(&object) || left.contains(&slot) {
+                    break;
+                }
+                let out_of_order = folded
+                    .iter()
+                    .any(|(s, e)| *s > slot && e.conflicts_with(&effects));
+                if out_of_order || effects.conflicts_with(&crossed) {
+                    // Leave this fill in place but keep folding the other slots,
+                    // whose values may still move.
+                    crossed.merge(&effects);
+                    left.push(slot);
                     continue;
                 }
-                if let Some(properties) = object_properties_mut(&mut statements[i]) {
-                    if let Some(slot) = properties.iter().position(|p| prop_key_is(&p.key, &prop)) {
-                        if is_placeholder(&properties[slot].value) {
-                            properties[slot].value = val;
-                            consumed[j] = true;
-                            record_defs(
-                                &statements[j],
-                                &mut defined_after_regs,
-                                &mut defined_after_vars,
-                            );
-                            j += 1;
-                            continue;
-                        }
+                match object_properties_mut(&mut statements[i]) {
+                    Some(properties) if is_placeholder(&properties[slot].value) => {
+                        properties[slot].value = value;
                     }
+                    _ => break,
                 }
-                break;
-            } else if obj_reassigned(&statements[j], &obj)
-                || obj_used(&statements[j], &obj)
-                || stmt_has_side_effects(&statements[j])
-            {
+                consumed[j] = true;
+                folded.push((slot, effects));
+                continue;
+            }
+            if stmt_has_side_effects(&statements[j]) {
                 break;
             }
-            record_defs(
-                &statements[j],
-                &mut defined_after_regs,
-                &mut defined_after_vars,
-            );
-            j += 1;
+            let effects = Effects::of_stmt(&statements[j]);
+            if effects.reads.contains(&object) || effects.writes.contains(&object) {
+                break;
+            }
+            crossed.merge(&effects);
         }
-        i += 1;
     }
-    if consumed.iter().any(|&c| c) {
-        let mut idx = 0;
-        statements.retain(|_| {
-            let keep = !consumed[idx];
-            idx += 1;
-            keep
-        });
-    }
+    drop_marked(statements, &consumed);
 }
 
 fn named_member_fill(stmt: &Statement, obj: &ObjRef) -> Option<(String, Expression)> {
@@ -325,21 +272,43 @@ enum ObjRef {
     Name(String),
 }
 
-fn object_literal_def(stmt: &Statement) -> Option<(ObjRef, usize)> {
+impl ObjRef {
+    fn binding(&self) -> Binding {
+        match self {
+            ObjRef::Register(r) => Binding::Register(*r),
+            ObjRef::Name(n) => Binding::Variable(n.clone()),
+        }
+    }
+}
+
+fn object_literal_def(stmt: &Statement) -> Option<ObjRef> {
+    if object_properties(stmt)?.is_empty() {
+        return None;
+    }
     match stmt {
         Statement::Assign {
             target: AssignTarget::Binding(Binding::Register(r)),
-            value: Expression::Object { properties },
-        } if !properties.is_empty() => Some((ObjRef::Register(*r), properties.len())),
+            ..
+        } => Some(ObjRef::Register(*r)),
         Statement::Assign {
             target: AssignTarget::Binding(Binding::Variable(name)),
-            value: Expression::Object { properties },
-        } if !properties.is_empty() => Some((ObjRef::Name(name.clone()), properties.len())),
-        Statement::Let {
-            name,
+            ..
+        }
+        | Statement::Let { name, .. } => Some(ObjRef::Name(name.clone())),
+        _ => None,
+    }
+}
+
+fn object_properties(stmt: &Statement) -> Option<&[ObjectProperty]> {
+    match stmt {
+        Statement::Assign {
             value: Expression::Object { properties },
             ..
-        } if !properties.is_empty() => Some((ObjRef::Name(name.clone()), properties.len())),
+        }
+        | Statement::Let {
+            value: Expression::Object { properties },
+            ..
+        } => Some(properties),
         _ => None,
     }
 }
@@ -392,63 +361,6 @@ fn slot_index_fill(
     }
 }
 
-// Record the register/variable a statement binds, so a later fill value can be
-// tested for referencing it. Only simple register/variable/let targets create a
-// name a fill value could read; member/index writes mutate an existing binding.
-fn record_defs(stmt: &Statement, regs: &mut Vec<u32>, vars: &mut Vec<String>) {
-    match stmt {
-        Statement::Assign {
-            target: AssignTarget::Binding(Binding::Register(r)),
-            ..
-        } => regs.push(*r),
-        Statement::Assign {
-            target: AssignTarget::Binding(Binding::Variable(n)),
-            ..
-        } => vars.push(n.clone()),
-        Statement::Let { name, .. } => vars.push(name.clone()),
-        _ => {}
-    }
-}
-
-// Whether a fill value reads any register/variable defined after the object
-// literal. Such a value cannot be hoisted into the literal without reading it
-// before it is assigned.
-fn val_refs_forward(val: &Expression, regs: &[u32], vars: &[String]) -> bool {
-    use crate::ir::Visitor;
-    struct C<'a> {
-        regs: &'a [u32],
-        vars: &'a [String],
-        found: bool,
-    }
-    impl Visitor<'_> for C<'_> {
-        fn visit_expression(&mut self, e: &Expression) {
-            match e {
-                Expression::Value(Value::Binding(Binding::Register(r)))
-                    if self.regs.contains(r) =>
-                {
-                    self.found = true
-                }
-                Expression::Value(Value::Binding(Binding::Variable(n)))
-                    if self.vars.iter().any(|v| v == n) =>
-                {
-                    self.found = true
-                }
-                _ => {}
-            }
-            if !self.found {
-                self.walk_expression(e);
-            }
-        }
-    }
-    let mut c = C {
-        regs,
-        vars,
-        found: false,
-    };
-    c.visit_expression(val);
-    c.found
-}
-
 fn obj_reassigned(stmt: &Statement, obj: &ObjRef) -> bool {
     match (obj, stmt) {
         (
@@ -468,60 +380,6 @@ fn obj_reassigned(stmt: &Statement, obj: &ObjRef) -> bool {
         (ObjRef::Name(n), Statement::Let { name, .. }) => name == n,
         _ => false,
     }
-}
-
-fn obj_used(stmt: &Statement, obj: &ObjRef) -> bool {
-    match obj {
-        ObjRef::Register(r) => is_reg_used(stmt, *r),
-        ObjRef::Name(n) => stmt_uses_var(stmt, n),
-    }
-}
-
-fn stmt_uses_var(stmt: &Statement, name: &str) -> bool {
-    match stmt {
-        Statement::Assign { target, value } => {
-            target_uses_var(target, name) || expr_uses_var(value, name)
-        }
-        Statement::Let { value, .. } => expr_uses_var(value, name),
-        Statement::Expr(e) | Statement::Return(Some(e)) | Statement::Throw(e) => {
-            expr_uses_var(e, name)
-        }
-        Statement::If { condition, .. }
-        | Statement::While { condition, .. }
-        | Statement::DoWhile { condition, .. } => expr_uses_var(condition, name),
-        _ => false,
-    }
-}
-
-fn target_uses_var(target: &AssignTarget, name: &str) -> bool {
-    match target {
-        AssignTarget::Member { object, .. } => expr_uses_var(object, name),
-        AssignTarget::Index { object, key } => {
-            expr_uses_var(object, name) || expr_uses_var(key, name)
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_var(expr: &Expression, name: &str) -> bool {
-    use crate::ir::Visitor;
-    struct C<'a>(&'a str, bool);
-    impl Visitor<'_> for C<'_> {
-        fn visit_expression(&mut self, e: &Expression) {
-            if let Expression::Value(Value::Binding(Binding::Variable(n))) = e {
-                if n == self.0 {
-                    self.1 = true;
-                    return;
-                }
-            }
-            if !self.1 {
-                self.walk_expression(e);
-            }
-        }
-    }
-    let mut c = C(name, false);
-    c.visit_expression(expr);
-    c.1
 }
 
 fn is_placeholder(expr: &Expression) -> bool {

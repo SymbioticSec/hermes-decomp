@@ -2,6 +2,7 @@ mod inlining;
 mod usage;
 
 use crate::ir::{map_nested_bodies, AssignTarget, Binding, Expression, Statement};
+use crate::transforms::effects::{can_move_to_read, Effects};
 use inlining::inline_chains_in_stmt;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -78,9 +79,10 @@ fn use_follows_without_interference(
     expr: &Expression,
 ) -> bool {
     use crate::ir::{expr_uses_register, stmt_has_side_effects, stmt_uses_register};
+    let effects = Effects::of_expr(expr);
     for stmt in &stmts[def_idx + 1..] {
         if stmt_uses_register(stmt, reg) {
-            return match stmt {
+            let reaches = match stmt {
                 Statement::Assign { .. }
                 | Statement::Let { .. }
                 | Statement::Expr(_)
@@ -92,18 +94,11 @@ fn use_follows_without_interference(
                 Statement::Switch { discriminant, .. } => expr_uses_register(discriminant, reg),
                 _ => false,
             };
+            // The statement may itself store or call before it gets to the use.
+            return reaches && can_move_to_read(&effects, stmt, &Binding::Register(reg), &|_| None);
         }
-        if stmt_has_side_effects(stmt) {
+        if stmt_has_side_effects(stmt) || effects.conflicts_with(&Effects::of_stmt(stmt)) {
             return false;
-        }
-        if let Statement::Assign {
-            target: AssignTarget::Binding(Binding::Register(w)),
-            ..
-        } = stmt
-        {
-            if expr_uses_register(expr, *w) {
-                return false;
-            }
         }
     }
     false
@@ -209,5 +204,34 @@ mod tests {
         // r0 should NOT be inlined because it's used twice
         // But r1 and r2 definitions should remain
         assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn a_read_does_not_follow_a_store_or_a_call_to_its_use() {
+        let var = |n: &str| Expression::Value(Value::Binding(Binding::Variable(n.into())));
+        let read = Statement::assign_reg(0, Expression::member(var("o"), "v"));
+        // r0 = o.v; o.v = 9; return r0;
+        let store = vec![
+            read.clone(),
+            Statement::Assign {
+                target: AssignTarget::Member {
+                    object: var("o"),
+                    property: "v".into(),
+                },
+                value: Expression::constant(crate::ir::Constant::Integer(9)),
+            },
+            Statement::Return(Some(Expression::register(0))),
+        ];
+        assert_eq!(optimize_chain_access(store.clone()), store);
+        // r0 = o.v; return f() + r0;
+        let call = vec![
+            read,
+            Statement::Return(Some(Expression::binary(
+                crate::ir::BinaryOp::Add,
+                Expression::call(var("f"), vec![]),
+                Expression::register(0),
+            ))),
+        ];
+        assert_eq!(optimize_chain_access(call.clone()), call);
     }
 }

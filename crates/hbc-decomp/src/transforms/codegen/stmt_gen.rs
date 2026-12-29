@@ -211,7 +211,7 @@ impl Codegen {
             Statement::Comment(s) => {
                 // Loop labels are placed by `generate_statements`, on the loop
                 // they belong to; one that reaches here has no loop.
-                if super::loop_label(s).is_some() {
+                if super::jump_label(s).is_some() {
                     return String::new();
                 }
                 format!("{indent}// {s}\n")

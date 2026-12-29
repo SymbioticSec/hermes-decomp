@@ -428,15 +428,9 @@ pub fn propagate_module_names(
                         }) = target
                         {
                             if let Some(ctx) = closure_ctx {
-                                // Walk up levels to find the defining function
-                                let mut defining_func = *func_id;
-                                for _ in 0..*level {
-                                    if let Some(&p) = ctx.parent_function.get(&defining_func) {
-                                        defining_func = p;
-                                    }
+                                if let Some(owner) = ctx.slot_owner(*func_id, *level) {
+                                    ctx.update_slot_variable(owner, *slot, name.clone());
                                 }
-                                // Update the slot name
-                                ctx.update_slot_variable(defining_func, *slot, name.clone());
                             }
                         }
                     }
@@ -466,13 +460,9 @@ pub fn propagate_module_names(
                             }) = target
                             {
                                 if let Some(ctx) = closure_ctx {
-                                    let mut defining_func = *func_id;
-                                    for _ in 0..*level {
-                                        if let Some(&p) = ctx.parent_function.get(&defining_func) {
-                                            defining_func = p;
-                                        }
+                                    if let Some(owner) = ctx.slot_owner(*func_id, *level) {
+                                        ctx.update_slot_variable(owner, *slot, name.clone());
                                     }
-                                    ctx.update_slot_variable(defining_func, *slot, name.clone());
                                 }
                             }
                         }
@@ -535,13 +525,9 @@ pub fn propagate_module_names(
                             }) = target
                             {
                                 if let Some(ctx) = closure_ctx {
-                                    let mut defining_func = *func_id;
-                                    for _ in 0..*level {
-                                        if let Some(&p) = ctx.parent_function.get(&defining_func) {
-                                            defining_func = p;
-                                        }
+                                    if let Some(owner) = ctx.slot_owner(*func_id, *level) {
+                                        ctx.update_slot_variable(owner, *slot, name.clone());
                                     }
-                                    ctx.update_slot_variable(defining_func, *slot, name.clone());
                                 }
                             } else if let crate::ir::AssignTarget::Binding(Binding::Variable(v)) =
                                 target

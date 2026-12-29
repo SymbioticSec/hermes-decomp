@@ -204,14 +204,27 @@ fn escapes_loop(stmt: &Statement, in_switch: bool) -> bool {
             .flat_map(|(_, b)| b)
             .chain(default.iter().flatten())
             .any(|s| escapes_loop(s, true)),
-        // Nested loops swallow their own break/continue.
-        Statement::While { .. }
-        | Statement::DoWhile { .. }
-        | Statement::For { .. }
-        | Statement::ForIn { .. }
-        | Statement::ForOf { .. } => false,
+        // Nested loops swallow their own break/continue. A `continue` with a
+        // label is for a loop outside them, and may be for this one: at the
+        // bottom of a `do..while` it would run the exit test it used to skip.
+        Statement::While { body, .. }
+        | Statement::DoWhile { body, .. }
+        | Statement::For { body, .. }
+        | Statement::ForIn { body, .. }
+        | Statement::ForOf { body, .. } => body.iter().any(has_labeled_continue),
         _ => false,
     }
+}
+
+fn has_labeled_continue(stmt: &Statement) -> bool {
+    if matches!(stmt, Statement::Continue(Some(_))) {
+        return true;
+    }
+    let mut found = false;
+    crate::ir::for_each_nested_body(stmt, &mut |body: &[Statement]| {
+        found |= body.iter().any(has_labeled_continue);
+    });
+    found
 }
 
 // Logical negation of a loop exit test, simplifying comparison operators so
@@ -359,5 +372,27 @@ mod tests {
         ])];
         let out = convert_while_true_loops(input);
         assert!(matches!(out[0], Statement::DoWhile { .. }));
+    }
+    #[test]
+    fn does_not_convert_with_an_inner_loop_continuing_this_one() {
+        // `continue label0` skips the exit test, which a do/while would run.
+        let inner = |jump: Statement| Statement::While {
+            condition: var("more"),
+            body: vec![Statement::If {
+                condition: var("skip"),
+                then_body: vec![jump],
+                else_body: vec![],
+            }],
+        };
+        let outer = |jump: Statement| {
+            convert_while_true_loops(vec![while_true(vec![
+                inner(jump),
+                if_break(cmp(BinaryOp::Ge, "i", "n"), vec![]),
+            ])])
+        };
+        let out = outer(Statement::Continue(Some("label0".to_string())));
+        assert!(matches!(out[0], Statement::While { .. }), "{out:?}");
+        let out = outer(Statement::Continue(None));
+        assert!(matches!(out[0], Statement::DoWhile { .. }), "{out:?}");
     }
 }

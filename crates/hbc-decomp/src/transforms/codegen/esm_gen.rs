@@ -221,6 +221,11 @@ impl Codegen {
         // Local aliases already declared for a re-bound module load.
         let mut declared_aliases: HashSet<String> = HashSet::new();
         let mut exports = Vec::new();
+        // Same pending-label tracking as `Codegen::generate_statements`:
+        // structure recovery emits `blockN:` / `labelN:` comments ahead of a
+        // labeled block or loop, and `generate_stmt` drops those comments on
+        // the assumption that the caller attaches them to the target.
+        let mut pending_labels: Vec<String> = Vec::new();
 
         for (i, stmt) in statements.iter().enumerate() {
             // Skip statements consumed by re-export pattern
@@ -282,7 +287,36 @@ impl Codegen {
                     body_stmts.push(alias_line_once(line, &mut declared_aliases));
                 }
                 EsmClassification::Skip => {}
-                EsmClassification::Body => body_stmts.push(self.generate_stmt(stmt)),
+                EsmClassification::Body => {
+                    if let Statement::Comment(text) = stmt {
+                        if let Some(label) = super::jump_label(text) {
+                            pending_labels
+                                .retain(|l| l.starts_with("block") != label.starts_with("block"));
+                            pending_labels.push(label.to_string());
+                            continue;
+                        }
+                    }
+                    let kind = match stmt {
+                        Statement::While { .. }
+                        | Statement::DoWhile { .. }
+                        | Statement::For { .. }
+                        | Statement::ForIn { .. }
+                        | Statement::ForOf { .. } => Some("label"),
+                        Statement::Block(_) => Some("block"),
+                        _ => None,
+                    };
+                    let mut rendered = String::new();
+                    if let Some(i) =
+                        kind.and_then(|k| pending_labels.iter().position(|l| l.starts_with(k)))
+                    {
+                        let label = pending_labels.remove(i);
+                        if super::stmt_jumps_to_label(stmt, &label) {
+                            rendered.push_str(&format!("{}{label}:\n", self.current_indent()));
+                        }
+                    }
+                    rendered.push_str(&self.generate_stmt(stmt));
+                    body_stmts.push(rendered);
+                }
             }
         }
 
@@ -1453,13 +1487,18 @@ fn dedupe_const_export_collisions(
         // function, where it would shadow the colliding local the body reads
         // (`const X_export = function X() { return X(); }` recurses forever).
         // The function expression takes the alias as its name too.
-        let value = ["function ", "function* ", "async function ", "async function* "]
-            .iter()
-            .find_map(|kw| {
-                let rest = value.strip_prefix(*kw)?.strip_prefix(name.as_str())?;
-                rest.starts_with('(').then(|| format!("{kw}{alias}{rest}"))
-            })
-            .unwrap_or_else(|| value.to_string());
+        let value = [
+            "function ",
+            "function* ",
+            "async function ",
+            "async function* ",
+        ]
+        .iter()
+        .find_map(|kw| {
+            let rest = value.strip_prefix(*kw)?.strip_prefix(name.as_str())?;
+            rest.starts_with('(').then(|| format!("{kw}{alias}{rest}"))
+        })
+        .unwrap_or_else(|| value.to_string());
         extra.push(format!("const {alias} = {value};\n"));
         *exp = format!("export {{ {alias} as {name} }};");
     }
@@ -1482,10 +1521,16 @@ fn module_level_bindings(
         if line.starts_with(char::is_whitespace) || line.starts_with("export ") {
             continue;
         }
-        let Some((kw, rest)) = ["const ", "let ", "var ", "class ", "async function ", "function "]
-            .iter()
-            .find_map(|kw| line.strip_prefix(*kw).map(|r| (*kw, r)))
-        else {
+        let Some((kw, rest)) = [
+            "const ",
+            "let ",
+            "var ",
+            "class ",
+            "async function ",
+            "function ",
+        ]
+        .iter()
+        .find_map(|kw| line.strip_prefix(*kw).map(|r| (*kw, r))) else {
             continue;
         };
         let rest = rest.trim_start_matches('*').trim_start();
@@ -1581,8 +1626,10 @@ mod function_export_tests {
         dedupe_function_decl_export_collisions(&[], &body, &mut exports);
         assert_eq!(
             exports,
-            v(&["function useTheme_export(arg0) {\n  return useTheme(arg0);\n}\n\
-                 export { useTheme_export as useTheme };"])
+            v(&[
+                "function useTheme_export(arg0) {\n  return useTheme(arg0);\n}\n\
+                 export { useTheme_export as useTheme };"
+            ])
         );
     }
 
@@ -1596,7 +1643,10 @@ mod function_export_tests {
             "export function warn2(a) {\n}",
         ]);
         dedupe_function_decl_export_collisions(&imports, &body, &mut exports);
-        assert_eq!(exports[0], "function min_export() {\n}\nexport { min_export as min };");
+        assert_eq!(
+            exports[0],
+            "function min_export() {\n}\nexport { min_export as min };"
+        );
         assert_eq!(
             exports[1],
             "async function* error_export(a) {\n}\nexport { error_export as error };"
@@ -1611,5 +1661,30 @@ mod function_export_tests {
         let mut exports = before.clone();
         dedupe_function_decl_export_collisions(&[], &body, &mut exports);
         assert_eq!(exports, before);
+    }
+
+    #[test]
+    fn top_level_labeled_block_emits_label_in_esm_module() {
+        use crate::ir::{Constant, Expression, Statement, Value};
+        use crate::transforms::codegen::{Codegen, CodegenOptions};
+
+        let stmts = vec![
+            Statement::Comment("block0:".to_string()),
+            Statement::Block(vec![Statement::If {
+                condition: Expression::Value(Value::Constant(Constant::Bool(true))),
+                then_body: vec![Statement::Break(Some("block0".to_string()))],
+                else_body: vec![],
+            }]),
+        ];
+        let mut cg = Codegen::new(CodegenOptions::default());
+        let out = cg.generate_esm_module(&stmts, 1, Some("test"));
+        assert!(
+            out.contains("block0:\n{"),
+            "expected ESM module to attach block0: label before block, got:\n{out}"
+        );
+        assert!(
+            out.contains("break block0;"),
+            "expected break block0; in output, got:\n{out}"
+        );
     }
 }

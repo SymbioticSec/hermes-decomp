@@ -218,7 +218,10 @@ impl OverwriteIndex {
         let Some(&o) = positions.get(positions.partition_point(|&j| j < start)) else {
             return false;
         };
-        if let Some(&b) = self.barriers.get(self.barriers.partition_point(|&j| j < start)) {
+        if let Some(&b) = self
+            .barriers
+            .get(self.barriers.partition_point(|&j| j < start))
+        {
             if b < o {
                 return false;
             }

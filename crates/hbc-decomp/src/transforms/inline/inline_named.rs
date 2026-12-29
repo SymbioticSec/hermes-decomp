@@ -4,6 +4,7 @@
 // This pass inlines variables that are assigned once and used once, eliminating temporaries.
 
 use crate::ir::{map_nested_bodies_mut, AssignTarget, Binding, Expression, Statement, Value};
+use crate::transforms::effects::{can_move_to_read, for_each_event, Effects, Event};
 use std::collections::BTreeMap;
 
 use super::cleanup::cleanup_noise;
@@ -140,6 +141,7 @@ pub fn inline_named_variables_keeping(
     // read in a loop body left `t` undeclared. A non-constant value can also
     // change between iterations, so such a definition stays a variable.
     let read_in_loop = nonconstant_defs_read_in_loops(&stmts);
+    let outdated = defs_read_after_a_change(&stmts, &def_count);
     let multi_use_candidates: std::collections::HashSet<String> = def_count
         .iter()
         .filter(|(name, &defs)| {
@@ -147,6 +149,7 @@ pub fn inline_named_variables_keeping(
                 || !is_inlinable_name(name)
                 || keep.contains(*name)
                 || read_in_loop.contains(*name)
+                || outdated.contains(*name)
             {
                 return false;
             }
@@ -237,7 +240,12 @@ fn inline_named_with_candidates(
                     def_pos.insert(name.clone(), result.len());
                     multi_use_defs.insert(name.clone(), value);
                 } else {
-                    if value.has_side_effects() && pending.values().any(|e| e.has_side_effects()) {
+                    // A call and a property read keep their order too.
+                    let effects = Effects::of_expr(&value);
+                    if pending
+                        .values()
+                        .any(|e| Effects::of_expr(e).conflicts_with(&effects))
+                    {
                         flush_pending(&mut pending, &mut result);
                     }
                     pending.insert(name.clone(), value);
@@ -441,11 +449,21 @@ fn flush_pending_blocked_by(
             | Statement::Comment(_)
     );
     let effects = crate::ir::stmt_has_side_effects(stmt);
-    let writes_memory = stmt_may_write_memory(stmt);
+    let statement = Effects::of_stmt(stmt);
+    let writes_memory = statement.runs_code;
     let written = assigned_variable_names(stmt);
     let blocked: Vec<String> = pending
         .iter()
-        .filter(|(_, value)| {
+        .filter(|(name, value)| {
+            // Whatever the statement evaluates before it gets to the value.
+            let binding = Binding::Variable((*name).clone());
+            let effect = Effects::of_expr(value);
+            if effect.runs_code
+                && statement.reads.contains(&binding)
+                && !can_move_to_read(&effect, stmt, &binding, &|_| None)
+            {
+                return true;
+            }
             if structured || written.iter().any(|w| expr_reads_variable(value, w)) {
                 return true;
             }
@@ -471,43 +489,6 @@ fn flush_pending_blocked_by(
             });
         }
     }
-}
-
-// Whether a flat statement can change what a property read evaluates to: it
-// calls something, constructs something, stores into a property or index,
-// deletes one, or suspends. An array or object literal with no call inside
-// does none of that, even though it counts as an effect elsewhere.
-fn stmt_may_write_memory(stmt: &Statement) -> bool {
-    use crate::ir::Visitor;
-    struct C(bool);
-    impl<'a> Visitor<'a> for C {
-        fn visit_expression(&mut self, e: &'a Expression) {
-            if matches!(
-                e,
-                Expression::Call { .. }
-                    | Expression::New { .. }
-                    | Expression::Assignment { .. }
-                    | Expression::Await(_)
-                    | Expression::Yield { .. }
-                    | Expression::Unknown { .. }
-            ) {
-                self.0 = true;
-            }
-            self.walk_expression(e);
-        }
-        fn visit_assign_target(&mut self, target: &'a AssignTarget) {
-            if !matches!(target, AssignTarget::Binding(_)) {
-                self.0 = true;
-            }
-            self.walk_assign_target(target);
-        }
-    }
-    if matches!(stmt, Statement::Delete { .. }) {
-        return true;
-    }
-    let mut c = C(false);
-    c.visit_statement(stmt);
-    c.0
 }
 
 fn assigned_variable_names(stmt: &Statement) -> Vec<String> {
@@ -572,7 +553,104 @@ fn nonconstant_defs_read_in_loops(stmts: &[Statement]) -> std::collections::Hash
     for s in stmts {
         c.visit_statement(s);
     }
-    c.read_in_loop.intersection(&c.nonconstant).cloned().collect()
+    c.read_in_loop
+        .intersection(&c.nonconstant)
+        .cloned()
+        .collect()
+}
+
+// Names whose value could come out different at one of their uses than it was at
+// their definition: a property it reads may have been stored into or a call may
+// have changed it (`tmp = o.x; o.x = tmp + 1; return tmp`), or a variable it
+// reads was reassigned. Those keep their binding. Follows the statements in the
+// order they are written, so a change in one arm of a branch counts for the next
+// arm as well, which only keeps a few more bindings than needed.
+fn defs_read_after_a_change(
+    stmts: &[Statement],
+    def_count: &BTreeMap<String, usize>,
+) -> std::collections::HashSet<String> {
+    use crate::ir::Visitor;
+    use std::collections::{HashMap, HashSet};
+
+    struct Definitions<'c> {
+        def_count: &'c BTreeMap<String, usize>,
+        values: HashMap<String, Effects>,
+    }
+    impl<'a> Visitor<'a> for Definitions<'_> {
+        fn visit_statement(&mut self, stmt: &'a Statement) {
+            if let Statement::Assign {
+                target: AssignTarget::Binding(Binding::Variable(name)),
+                value,
+            }
+            | Statement::Let { name, value, .. } = stmt
+            {
+                if self.def_count.get(name) == Some(&1)
+                    && is_inlinable_name(name)
+                    && is_simple_pure_expr(value)
+                {
+                    self.values.insert(name.clone(), Effects::of_expr(value));
+                }
+            }
+            self.walk_statement(stmt);
+        }
+    }
+    let mut definitions = Definitions {
+        def_count,
+        values: HashMap::new(),
+    };
+    for s in stmts {
+        definitions.visit_statement(s);
+    }
+    let mut values = definitions.values;
+
+    let mut clock: usize = 0;
+    let mut last_code: usize = 0;
+    let mut last_write: HashMap<Binding, usize> = HashMap::new();
+    let mut defined_at: HashMap<String, usize> = HashMap::new();
+    let mut outdated: HashSet<String> = HashSet::new();
+    for s in stmts {
+        for_each_event(s, &mut |event| {
+            clock += 1;
+            match event {
+                Event::RunCode => last_code = clock,
+                Event::Read(Binding::Variable(name)) => {
+                    let (Some(value), Some(&defined)) = (values.get(name), defined_at.get(name))
+                    else {
+                        return;
+                    };
+                    let changed = (value.reads_memory && last_code > defined)
+                        || value
+                            .reads
+                            .iter()
+                            .any(|b| last_write.get(b).is_some_and(|&w| w > defined));
+                    if changed {
+                        outdated.insert(name.clone());
+                    }
+                }
+                Event::Write(binding) => {
+                    if let Binding::Variable(name) = &binding {
+                        if let Some(value) = values.get(name) {
+                            // `tmp2 = tmp + 1` is as volatile as the `tmp` that
+                            // is folded into it.
+                            let mut whole = value.clone();
+                            for read in &value.reads {
+                                if let Binding::Variable(inner) = read {
+                                    if let Some(effects) = values.get(inner) {
+                                        whole.merge(effects);
+                                    }
+                                }
+                            }
+                            values.insert(name.clone(), whole);
+                            defined_at.insert(name.clone(), clock);
+                        }
+                    }
+                    last_write.insert(binding, clock);
+                }
+                _ => {}
+            }
+        });
+    }
+    outdated
 }
 
 fn expr_reads_variable(expr: &Expression, name: &str) -> bool {
@@ -828,6 +906,52 @@ mod pending_order_tests {
     }
 
     #[test]
+    fn a_multi_use_read_is_not_repeated_after_a_store() {
+        // tmp = o.x; o.x = tmp + 1; return tmp   (`return o.x++`)
+        let stmts = vec![
+            assign("tmp", Expression::member(var("o"), "x")),
+            Statement::Assign {
+                target: AssignTarget::Member {
+                    object: var("o"),
+                    property: "x".to_string(),
+                },
+                value: Expression::binary(
+                    crate::ir::BinaryOp::Add,
+                    var("tmp"),
+                    Expression::constant(Constant::Integer(1)),
+                ),
+            },
+            Statement::Return(Some(var("tmp"))),
+        ];
+        assert_eq!(inline_named_variables(stmts.clone()), stmts);
+    }
+
+    #[test]
+    fn a_multi_use_read_is_repeated_while_nothing_changes_it() {
+        // tmp = o.x; y = tmp + tmp; f(y)
+        let sum = |e: Expression| Expression::binary(crate::ir::BinaryOp::Add, e.clone(), e);
+        let read = Expression::member(var("o"), "x");
+        let out = inline_named_variables(vec![
+            assign("tmp", read.clone()),
+            assign("y", sum(var("tmp"))),
+            Statement::Expr(call("f")),
+        ]);
+        assert_eq!(out[0], assign("y", sum(read)));
+    }
+
+    #[test]
+    fn a_deferred_call_stays_before_the_read_that_follows_it() {
+        // tmp2 = f(); tmp = o.x; g.y = tmp + tmp2
+        let sum = Expression::binary(crate::ir::BinaryOp::Add, var("tmp"), var("tmp2"));
+        let out = inline_named_variables(vec![
+            assign("tmp2", call("f")),
+            assign("tmp", Expression::member(var("o"), "x")),
+            assign("y", sum),
+        ]);
+        assert_eq!(out[0], assign("tmp2", call("f")), "{out:?}");
+    }
+
+    #[test]
     fn a_multi_use_member_read_reaches_an_assignment_to_another_variable() {
         // fn = o.fn; if (fn != null) { str = fn(1); } if (str == null) str = "no"; return str
         // (`o?.fn?.(1)` after the Hermes `this` was stripped). The definition is
@@ -853,7 +977,10 @@ mod pending_order_tests {
                     var("str"),
                     Expression::constant(Constant::Null),
                 ),
-                then_body: vec![assign("str", Expression::constant(Constant::String("no".into())))],
+                then_body: vec![assign(
+                    "str",
+                    Expression::constant(Constant::String("no".into())),
+                )],
                 else_body: vec![],
             },
             Statement::Return(Some(var("str"))),
@@ -862,6 +989,9 @@ mod pending_order_tests {
         let text = crate::transforms::Codegen::new(Default::default()).generate_statements(&out);
         let defined = out.iter().any(|s| matches!(s,
             Statement::Assign { target: AssignTarget::Binding(Binding::Variable(n)), .. } if n == "fn"));
-        assert!(defined || !text.contains("= fn(1)"), "`fn` read with no definition: {text}");
+        assert!(
+            defined || !text.contains("= fn(1)"),
+            "`fn` read with no definition: {text}"
+        );
     }
 }

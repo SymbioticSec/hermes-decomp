@@ -1,4 +1,4 @@
-use crate::ir::{AssignTarget, Binding, Expression, PropertyKey, Statement, Value};
+use crate::ir::{AssignTarget, Binding, Expression, MutVisitor, PropertyKey, Statement, Value};
 use std::collections::BTreeMap;
 
 pub fn rename_registers(stmts: Vec<Statement>, names: &BTreeMap<u32, String>) -> Vec<Statement> {
@@ -314,226 +314,65 @@ pub fn rename_variables_in_stmts(stmts: &mut [Statement], renames: &BTreeMap<Str
             log::trace!(target: "renames", "{old} -> {new}");
         }
     }
+    let mut rename = RenameVariables(renames);
     for stmt in stmts {
-        rename_variables_in_stmt(stmt, renames);
+        rename.visit_statement(stmt);
     }
 }
 
-fn rename_variables_in_stmt(stmt: &mut Statement, renames: &BTreeMap<String, String>) {
-    match stmt {
-        Statement::Assign { target, value } => {
-            rename_variables_in_target(target, renames);
-            rename_variables_in_expr(value, renames);
+// Every place a variable is read, written or declared. Leaving one out splits the
+// binding in two: destructuring targets and JSX attributes were, once.
+struct RenameVariables<'a>(&'a BTreeMap<String, String>);
+
+impl RenameVariables<'_> {
+    fn rename(&self, name: &mut String) {
+        if let Some(new) = self.0.get(name) {
+            *name = new.clone();
         }
-        Statement::Delete { target, .. } => {
-            rename_variables_in_expr(target, renames);
-        }
-        Statement::Let { name, value, .. } => {
-            if let Some(new) = renames.get(name) {
-                *name = new.clone();
-            }
-            rename_variables_in_expr(value, renames);
-        }
-        Statement::Expr(e) => rename_variables_in_expr(e, renames),
-        Statement::Return(Some(e)) => rename_variables_in_expr(e, renames),
-        Statement::Throw(e) => rename_variables_in_expr(e, renames),
-        Statement::If {
-            condition,
-            then_body,
-            else_body,
-        } => {
-            rename_variables_in_expr(condition, renames);
-            rename_variables_in_stmts(then_body, renames);
-            rename_variables_in_stmts(else_body, renames);
-        }
-        Statement::While { condition, body } => {
-            rename_variables_in_expr(condition, renames);
-            rename_variables_in_stmts(body, renames);
-        }
-        Statement::DoWhile { body, condition } => {
-            rename_variables_in_stmts(body, renames);
-            rename_variables_in_expr(condition, renames);
-        }
-        Statement::For {
-            init,
-            condition,
-            update,
-            body,
-        } => {
-            if let Some(i) = init {
-                rename_variables_in_stmt(i, renames);
-            }
-            if let Some(c) = condition {
-                rename_variables_in_expr(c, renames);
-            }
-            if let Some(u) = update {
-                rename_variables_in_stmt(u, renames);
-            }
-            rename_variables_in_stmts(body, renames);
-        }
-        Statement::Block(inner) => {
-            rename_variables_in_stmts(inner, renames);
-        }
-        // The iterated expression and the loop variable are reads and a
-        // binding like any other; skipping them left `for (k in arg1)` after
-        // every other `arg1` had become the parameter's name.
-        Statement::ForOf {
-            variable,
-            iterable,
-            body,
-        } => {
-            if let Some(new_name) = renames.get(variable) {
-                *variable = new_name.clone();
-            }
-            rename_variables_in_expr(iterable, renames);
-            rename_variables_in_stmts(body, renames);
-        }
-        Statement::ForIn {
-            variable,
-            object,
-            body,
-        } => {
-            if let Some(new_name) = renames.get(variable) {
-                *variable = new_name.clone();
-            }
-            rename_variables_in_expr(object, renames);
-            rename_variables_in_stmts(body, renames);
-        }
-        Statement::Switch {
-            discriminant,
-            cases,
-            default,
-        } => {
-            rename_variables_in_expr(discriminant, renames);
-            for (val, body) in cases {
-                rename_variables_in_expr(val, renames);
-                rename_variables_in_stmts(body, renames);
-            }
-            if let Some(d) = default {
-                rename_variables_in_stmts(d, renames);
-            }
-        }
-        Statement::TryCatch {
-            try_body,
-            catch_param,
-            catch_body,
-            finally_body,
-        } => {
-            rename_variables_in_stmts(try_body, renames);
-            if let Some(p) = catch_param {
-                if let Some(new) = renames.get(p) {
-                    *p = new.clone();
-                }
-            }
-            rename_variables_in_stmts(catch_body, renames);
-            rename_variables_in_stmts(finally_body, renames);
-        }
-        Statement::Class {
+    }
+}
+
+impl MutVisitor for RenameVariables<'_> {
+    fn visit_statement(&mut self, stmt: &mut Statement) {
+        // The name of a class and the parameters of its methods are not variables of
+        // this body.
+        if let Statement::Class {
             super_class,
             constructor,
             methods,
             ..
-        } => {
-            if let Some(s) = super_class {
-                rename_variables_in_expr(s, renames);
+        } = stmt
+        {
+            if let Some(super_class) = super_class {
+                self.visit_expression(super_class);
             }
-            if let Some(c) = constructor {
-                rename_variables_in_stmt(c, renames);
+            if let Some(constructor) = constructor {
+                self.visit_statement(constructor);
             }
-            for m in methods {
-                rename_variables_in_expr(&mut m.value, renames);
+            for method in methods {
+                self.visit_expression(&mut method.value);
             }
+            return;
         }
-        _ => {}
+        self.walk_statement(stmt);
     }
-}
 
-fn rename_variables_in_target(target: &mut AssignTarget, renames: &BTreeMap<String, String>) {
-    match target {
-        AssignTarget::Binding(Binding::Variable(name)) => {
-            if let Some(new_name) = renames.get(name) {
-                *name = new_name.clone();
-            }
+    fn visit_expression(&mut self, expr: &mut Expression) {
+        if let Expression::Value(Value::Binding(Binding::Variable(name))) = expr {
+            self.rename(name);
         }
-        AssignTarget::Member { object, .. } => rename_variables_in_expr(object, renames),
-        AssignTarget::Index { object, key } => {
-            rename_variables_in_expr(object, renames);
-            rename_variables_in_expr(key, renames);
-        }
-        _ => {}
+        self.walk_expression(expr);
     }
-}
 
-fn rename_variables_in_expr(expr: &mut Expression, renames: &BTreeMap<String, String>) {
-    match expr {
-        Expression::Value(Value::Binding(Binding::Variable(name))) => {
-            if let Some(new_name) = renames.get(name) {
-                *name = new_name.clone();
-            }
+    fn visit_assign_target(&mut self, target: &mut AssignTarget) {
+        if let AssignTarget::Binding(Binding::Variable(name)) = target {
+            self.rename(name);
         }
-        Expression::Binary { left, right, .. } => {
-            rename_variables_in_expr(left, renames);
-            rename_variables_in_expr(right, renames);
-        }
-        Expression::Unary { operand, .. } => rename_variables_in_expr(operand, renames),
-        Expression::Call { callee, arguments } => {
-            rename_variables_in_expr(callee, renames);
-            for arg in arguments {
-                rename_variables_in_expr(arg, renames);
-            }
-        }
-        Expression::Member {
-            object, property, ..
-        } => {
-            rename_variables_in_expr(object, renames);
-            if let PropertyKey::Computed(k) = property {
-                rename_variables_in_expr(k, renames);
-            }
-        }
-        Expression::New { callee, arguments } => {
-            rename_variables_in_expr(callee, renames);
-            for arg in arguments {
-                rename_variables_in_expr(arg, renames);
-            }
-        }
-        Expression::Conditional {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            rename_variables_in_expr(condition, renames);
-            rename_variables_in_expr(then_expr, renames);
-            rename_variables_in_expr(else_expr, renames);
-        }
-        Expression::Array { elements } => {
-            for elem in elements.iter_mut().flatten() {
-                rename_variables_in_expr(elem, renames);
-            }
-        }
-        Expression::Object { properties } => {
-            for prop in properties {
-                rename_variables_in_expr(&mut prop.value, renames);
-                if let PropertyKey::Computed(k) = &mut prop.key {
-                    rename_variables_in_expr(k, renames);
-                }
-            }
-        }
-        Expression::Assignment { target, value } => {
-            rename_variables_in_target(target, renames);
-            rename_variables_in_expr(value, renames);
-        }
-        // The same reads `rename_expr` reaches: a binding read inside `${...}`,
-        // a spread, an await or a yield is renamed with every other read.
-        Expression::TemplateLiteral { expressions, .. } => {
-            for e in expressions {
-                rename_variables_in_expr(e, renames);
-            }
-        }
-        Expression::Spread(inner) | Expression::Await(inner) => {
-            rename_variables_in_expr(inner, renames)
-        }
-        Expression::Yield { value, .. } => rename_variables_in_expr(value, renames),
-        _ => {}
+        self.walk_assign_target(target);
+    }
+
+    fn visit_binding_def(&mut self, name: &mut String) {
+        self.rename(name);
     }
 }
 
@@ -570,5 +409,29 @@ mod tests {
                 Statement::Expr(Expression::Spread(Box::new(var("clamp")))),
             ]
         );
+    }
+
+    #[test]
+    fn destructuring_targets_and_jsx_attributes_are_renamed() {
+        use crate::ir::AssignTarget;
+        let renames = BTreeMap::from([("tmp".to_string(), "first".to_string())]);
+        let mut stmts = vec![
+            Statement::Assign {
+                target: AssignTarget::DestructuringArray(vec![Some((
+                    AssignTarget::Binding(Binding::Variable("tmp".into())),
+                    None,
+                ))]),
+                value: var("pair"),
+            },
+            Statement::Expr(Expression::JSXElement {
+                tag: "View".into(),
+                attributes: vec![("style".into(), var("tmp"))],
+                children: vec![],
+            }),
+        ];
+        rename_variables_in_stmts(&mut stmts, &renames);
+        let text = format!("{stmts:?}");
+        assert!(!text.contains("tmp"), "{text}");
+        assert_eq!(text.matches("first").count(), 2);
     }
 }

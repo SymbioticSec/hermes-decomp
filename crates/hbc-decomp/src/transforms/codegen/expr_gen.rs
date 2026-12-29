@@ -41,6 +41,25 @@ impl Codegen {
                 };
                 let l = self.generate_expr_with_parens(left, l_prec);
                 let r = self.generate_expr_with_parens(right, r_prec);
+                // `-a ** 2` is a syntax error whatever the sign belongs to, a
+                // unary operator or a negative constant.
+                let l = if matches!(op, crate::ir::BinaryOp::Exp) && l.starts_with(['-', '+']) {
+                    format!("({l})")
+                } else {
+                    l
+                };
+                // `??` does not mix with `&&` / `||` without parentheses. The
+                // looser side already has them by precedence.
+                let r = if matches!(op, crate::ir::BinaryOp::NullishCoalesce) && is_and_or(right) {
+                    format!("({r})")
+                } else {
+                    r
+                };
+                let l = if matches!(op, crate::ir::BinaryOp::NullishCoalesce) && is_and_or(left) {
+                    format!("({l})")
+                } else {
+                    l
+                };
                 format!("{l} {op} {r}")
             }
             Expression::Unary { op, operand } => {
@@ -66,7 +85,7 @@ impl Codegen {
                         if let Some(neg_op) = negated {
                             let prec = neg_op.precedence();
                             let l = self.generate_expr_with_parens(left, prec);
-                            let r = self.generate_expr_with_parens(right, prec);
+                            let r = self.generate_expr_with_parens(right, prec + 1);
                             return format!("{l} {neg_op} {r}");
                         }
                         // Non-comparison binary: add parens to avoid precedence issues
@@ -80,7 +99,11 @@ impl Codegen {
                         Expression::Value(Value::Binding(_)) | Expression::Member { .. }
                     )
                 {
-                    let sign = if matches!(op, crate::ir::UnaryOp::Inc) { '+' } else { '-' };
+                    let sign = if matches!(op, crate::ir::UnaryOp::Inc) {
+                        '+'
+                    } else {
+                        '-'
+                    };
                     return format!("({} {sign} 1)", self.generate_expr(operand));
                 }
                 // `void 0` is the compiler's spelling of `undefined`.
@@ -93,9 +116,14 @@ impl Codegen {
                         return "undefined".to_string();
                     }
                 }
-                // For unary applied to non-binary expressions, check if parens needed
+                // A unary operator binds tighter than every operator but
+                // member access and calls: `-(a + b)`, `typeof (a + b)`.
                 match operand.as_ref() {
-                    Expression::Conditional { .. } | Expression::Assignment { .. } => {
+                    Expression::Binary { .. }
+                    | Expression::Conditional { .. }
+                    | Expression::Assignment { .. }
+                    | Expression::Yield { .. }
+                    | Expression::Function { .. } => {
                         format!("{op}({})", self.generate_expr(operand))
                     }
                     // `+(+x)` and `-(-x)` must not print as `++x` / `--x`,
@@ -508,7 +536,7 @@ impl Codegen {
                         attrs.push(format!("{{...{}}}", self.generate_expr(val)));
                     } else if let Expression::Value(Value::Constant(Constant::String(s))) = val {
                         // String value → `name="..."` (idiomatic JSX, not `={"..."}`).
-                        attrs.push(format!("{key}={s:?}"));
+                        attrs.push(jsx_string_attribute(key, s));
                     } else if matches!(
                         val,
                         Expression::Value(Value::Constant(Constant::Bool(true)))
@@ -573,7 +601,8 @@ impl Codegen {
                 parent_prec > 2
             }
             crate::ir::Expression::Function { .. } => parent_prec > 0,
-            crate::ir::Expression::Unary { .. } => parent_prec > 15,
+            // Only the base of `**` asks for 15, and `-a ** b` does not parse.
+            crate::ir::Expression::Unary { .. } => parent_prec > 14,
             _ => false,
         };
         let s = self.generate_expr(expr);
@@ -590,6 +619,29 @@ impl Codegen {
             .map(|e| self.generate_expr(e))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+fn is_and_or(expr: &crate::ir::Expression) -> bool {
+    use crate::ir::BinaryOp;
+    matches!(
+        expr,
+        crate::ir::Expression::Binary {
+            op: BinaryOp::And | BinaryOp::LogicalAnd | BinaryOp::Or | BinaryOp::LogicalOr,
+            ..
+        }
+    )
+}
+
+// A string attribute. JSX attribute strings have no escapes: a backslash is a
+// backslash, the first `"` ends the value and `&amp;` is decoded. A value that
+// would need one goes in braces as an ordinary JavaScript string.
+fn jsx_string_attribute(key: &str, value: &str) -> String {
+    let quoted = format!("\"{value}\"");
+    if value.contains('&') || format!("{value:?}") != quoted {
+        format!("{key}={{{}}}", crate::util::escape_js_string(value))
+    } else {
+        format!("{key}={quoted}")
     }
 }
 

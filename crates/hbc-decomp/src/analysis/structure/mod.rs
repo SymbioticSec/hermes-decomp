@@ -1,7 +1,11 @@
+mod conditions;
 mod conversion;
 mod exceptions;
 mod loops;
+mod placement;
 mod recovery;
+#[cfg(test)]
+mod tests;
 
 use crate::analysis::loops::LoopInfo;
 use crate::ir::{BlockId, CfgExceptionHandler, Expression, Statement};
@@ -23,6 +27,18 @@ pub(crate) struct RecoveryCtx<'a> {
     // any. A `break` out of the innermost loop from inside it needs the loop's
     // label, or it would only leave the switch.
     pub switch_loop_depth: Option<usize>,
+    // The blocks held back to go after the statement being recovered, with the
+    // loop depth they go to, outermost first. Only the last one is next in line:
+    // a path that ends early at any other loses what lies in between.
+    pub fences: Vec<(BlockId, usize)>,
+    // Set when a path was cut short without a statement saying where it goes.
+    pub lossy: bool,
+    // Every block that was given a place.
+    pub placed: HashSet<BlockId>,
+    pub conditions: &'a conditions::Conditions,
+    // Keep the exact shape a generator's resume state machine always had, as
+    // the pass that lifts it back to `yield`s matches it.
+    pub keep_machine_shape: bool,
 }
 
 impl RecoveryCtx<'_> {
@@ -30,10 +46,40 @@ impl RecoveryCtx<'_> {
     // needs: an outer loop's, or the innermost loop's when a `break` sits in a
     // switch at that depth.
     pub(super) fn loop_label(&self, i: usize, depth: usize, is_break: bool) -> Option<String> {
-        let innermost = i + 1 == depth;
-        let in_switch = is_break && self.switch_loop_depth == Some(depth);
-        (!innermost || in_switch).then(|| format!("label{i}"))
+        loop_label(i, depth, is_break, self.switch_loop_depth)
     }
+
+    // A path reached `block`, which already has its place. Record whether it
+    // really continues there.
+    pub(super) fn end_path(&mut self, block: BlockId, depth: usize) -> Structure {
+        if self.fences.last() != Some(&(block, depth)) {
+            self.lossy = true;
+        }
+        Structure::Block(block, vec![])
+    }
+
+    // Holds `block` back while the statement it follows is recovered.
+    pub(super) fn fence(&mut self, block: BlockId, depth: usize) {
+        self.visited.insert(block);
+        self.fences.push((block, depth));
+    }
+
+    pub(super) fn unfence(&mut self) {
+        if let Some((block, _)) = self.fences.pop() {
+            self.visited.remove(&block);
+        }
+    }
+}
+
+fn loop_label(
+    i: usize,
+    depth: usize,
+    is_break: bool,
+    switch_loop_depth: Option<usize>,
+) -> Option<String> {
+    let innermost = i + 1 == depth;
+    let in_switch = is_break && switch_loop_depth == Some(depth);
+    (!innermost || in_switch).then(|| format!("label{i}"))
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +119,8 @@ pub enum Structure {
     Break(Option<String>),
     Continue(Option<String>),
     Label(String, Box<Structure>),
+    // A block left early by `break label`.
+    LabeledBlock(String, Box<Structure>),
 }
 
 pub struct StructureAnalysis {

@@ -106,8 +106,13 @@ fn collect_copies(stmts: &[Statement], out: &mut HashSet<u32>) {
 // `x[Symbol.iterator]()`
 fn is_symbol_iterator_call(e: &Expression) -> bool {
     if let Expression::Call { callee, arguments } = e {
-        if let (true, Expression::Member { property: PropertyKey::Computed(c), .. }) =
-            (arguments.is_empty(), callee.as_ref())
+        if let (
+            true,
+            Expression::Member {
+                property: PropertyKey::Computed(c),
+                ..
+            },
+        ) = (arguments.is_empty(), callee.as_ref())
         {
             if let Expression::Member {
                 object,
@@ -175,14 +180,13 @@ fn lower(stmts: Vec<Statement>, iters: &HashSet<u32>) -> Vec<Statement> {
                 out.push(set(dst, value));
                 out.push(Statement::If {
                     condition: Expression::member(reg(dst), "done"),
-                    then_body: vec![
-                        set(it, undef()),
-                        set(dst, undef()),
-                    ],
+                    then_body: vec![set(it, undef()), set(dst, undef())],
                     else_body: vec![set(dst, Expression::member(reg(dst), "value"))],
                 });
             }
-            Statement::Expr(e) if method_call_on_reg(&e, "return").is_some_and(|r| iters.contains(&r)) => {
+            Statement::Expr(e)
+                if method_call_on_reg(&e, "return").is_some_and(|r| iters.contains(&r)) =>
+            {
                 let it = method_call_on_reg(&e, "return").unwrap();
                 out.push(Statement::If {
                     condition: Expression::member(reg(it), "return"),
@@ -253,7 +257,6 @@ fn lower(stmts: Vec<Statement>, iters: &HashSet<u32>) -> Vec<Statement> {
     }
     out
 }
-
 
 #[cfg(test)]
 mod tests {

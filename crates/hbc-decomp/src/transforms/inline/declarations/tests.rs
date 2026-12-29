@@ -198,3 +198,56 @@ fn generic_local_declared_when_outer_is_only_env_slots() {
         other => panic!("expected Let obj, got {other:?}"),
     }
 }
+
+#[test]
+fn the_slot_of_a_class_is_not_declared_beside_it() {
+    // A = undefined; class A {}   ->  class A {}
+    let class = Statement::Class {
+        name: "A".into(),
+        super_class: None,
+        constructor: None,
+        methods: vec![],
+    };
+    let mut stmts = vec![
+        Statement::Assign {
+            target: AssignTarget::Binding(Binding::Variable("A".into())),
+            value: Expression::constant(Constant::Undefined),
+        },
+        class.clone(),
+    ];
+    insert_declarations(&mut stmts, &[]);
+    assert_eq!(stmts, vec![class]);
+}
+
+// `if (x) { c = 1 } return () => c;`: the closure is a sibling of the branch, a
+// `let` inside it would leave the closure without the variable.
+#[test]
+fn an_own_slot_first_written_in_a_branch_is_declared_at_the_top() {
+    let mut stmts = vec![Statement::If {
+        condition: Expression::Value(Value::Parameter(0)),
+        then_body: vec![Statement::Assign {
+            target: AssignTarget::Binding(Binding::Variable("closure_0v2".into())),
+            value: Expression::constant(Constant::Integer(1)),
+        }],
+        else_body: vec![],
+    }];
+    let own = HashSet::from(["closure_0v2".to_string()]);
+    insert_declarations_with_slots(&mut stmts, &[], &BTreeMap::new(), &HashSet::new(), &own);
+    assert!(matches!(&stmts[0], Statement::Let { name, .. } if name == "closure_0v2"));
+    assert!(matches!(
+        &stmts[1],
+        Statement::If { then_body, .. } if matches!(then_body[0], Statement::Assign { .. })
+    ));
+}
+
+#[test]
+fn an_own_slot_written_at_the_top_is_declared_there() {
+    let mut stmts = vec![Statement::Assign {
+        target: AssignTarget::Binding(Binding::Variable("count".into())),
+        value: Expression::constant(Constant::Integer(1)),
+    }];
+    let own = HashSet::from(["count".to_string()]);
+    insert_declarations_with_slots(&mut stmts, &[], &BTreeMap::new(), &HashSet::new(), &own);
+    assert_eq!(stmts.len(), 1);
+    assert!(matches!(&stmts[0], Statement::Let { name, .. } if name == "count"));
+}

@@ -199,12 +199,12 @@ impl<'a> ClassAnalyzer<'a> {
                 else_body,
             } => Statement::If {
                 condition,
-                then_body: self.analyze(then_body),
-                else_body: self.analyze(else_body),
+                then_body: self.analyze_nested(then_body),
+                else_body: self.analyze_nested(else_body),
             },
             Statement::While { condition, body } => Statement::While {
                 condition,
-                body: self.analyze(body),
+                body: self.analyze_nested(body),
             },
             Statement::For {
                 init,
@@ -215,7 +215,7 @@ impl<'a> ClassAnalyzer<'a> {
                 init,
                 condition,
                 update,
-                body: self.analyze(body),
+                body: self.analyze_nested(body),
             },
             Statement::ForOf {
                 variable,
@@ -224,7 +224,7 @@ impl<'a> ClassAnalyzer<'a> {
             } => Statement::ForOf {
                 variable,
                 iterable,
-                body: self.analyze(body),
+                body: self.analyze_nested(body),
             },
             Statement::ForIn {
                 variable,
@@ -233,19 +233,19 @@ impl<'a> ClassAnalyzer<'a> {
             } => Statement::ForIn {
                 variable,
                 object,
-                body: self.analyze(body),
+                body: self.analyze_nested(body),
             },
-            Statement::Block(inner) => Statement::Block(self.analyze(inner)),
+            Statement::Block(inner) => Statement::Block(self.analyze_nested(inner)),
             Statement::TryCatch {
                 try_body,
                 catch_param,
                 catch_body,
                 finally_body,
             } => Statement::TryCatch {
-                try_body: self.analyze(try_body),
+                try_body: self.analyze_nested(try_body),
                 catch_param,
-                catch_body: self.analyze(catch_body),
-                finally_body: self.analyze(finally_body),
+                catch_body: self.analyze_nested(catch_body),
+                finally_body: self.analyze_nested(finally_body),
             },
             other => other,
         }

@@ -242,3 +242,29 @@ fn props_substitution_stops_at_a_direct_cycle() {
         "the recursive edge stays a reference: {text}"
     );
 }
+
+#[test]
+fn an_upper_case_string_tag_stays_a_call() {
+    // `<V />` would read a variable `V`; the source passed the string "V".
+    let call = |tag: &str| {
+        vec![Statement::Return(Some(Expression::Call {
+            callee: Box::new(Expression::Value(Value::Binding(Binding::Variable(
+                "createElement".into(),
+            )))),
+            arguments: vec![
+                Expression::constant(Constant::String(tag.into())),
+                Expression::constant(Constant::Null),
+            ],
+        }))]
+    };
+    let kept = reconstruct_jsx(call("V"));
+    assert!(matches!(
+        &kept[0],
+        Statement::Return(Some(Expression::Call { .. }))
+    ));
+    let lowered = reconstruct_jsx(call("div"));
+    assert!(matches!(
+        &lowered[0],
+        Statement::Return(Some(Expression::JSXElement { .. }))
+    ));
+}

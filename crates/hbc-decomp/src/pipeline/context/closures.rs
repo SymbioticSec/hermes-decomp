@@ -27,31 +27,15 @@ impl PipelineContext {
             closure_ctx.enrich_function_slot_names();
         }
 
-        let mut keys: Vec<_> = all_ir.keys().copied().collect();
-        keys.sort();
-        for i in keys {
-            let closure_info = closure_ctx.get_closure_info_for(i);
-            let Some(stmts) = all_ir.get_mut(&i) else {
-                continue;
-            };
-            let needs = !closure_info.slots.is_empty() || Self::body_has_closure_var(stmts);
-            if needs {
-                let old = std::mem::take(stmts);
-                let (resolved, baked) =
-                    crate::analysis::resolve_closures_recording(old, &closure_info);
-                *stmts = resolved;
-                if !baked.is_empty() {
-                    closure_ctx
-                        .baked_captures
-                        .entry(i)
-                        .or_default()
-                        .extend(baked);
-                }
-            }
+        if all_ir
+            .values()
+            .any(|stmts| Self::body_has_closure_var(stmts))
+        {
+            crate::transforms::name_closure_vars(all_ir, closure_ctx);
         }
     }
 
-    pub(super) fn body_has_closure_var(stmts: &[Statement]) -> bool {
+    fn body_has_closure_var(stmts: &[Statement]) -> bool {
         use crate::ir::{AssignTarget, Binding, Visitor};
         struct HasClosure(bool);
         impl Visitor<'_> for HasClosure {
