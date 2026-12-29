@@ -2,7 +2,29 @@
 
 use crate::error::{Error, Result};
 use crate::file::Instruction;
-use crate::opcode::{BytecodeFormat, OperandType, OperandValue};
+use crate::opcode::{BytecodeFormat, InstructionDef, OperandType, OperandValue};
+
+// Encoded size of an instruction: the opcode byte plus its operands.
+pub(crate) fn instruction_length(def: &InstructionDef) -> u32 {
+    1 + def
+        .operand_types
+        .iter()
+        .map(|t| operand_width(*t))
+        .sum::<u32>()
+}
+
+fn operand_width(ty: OperandType) -> u32 {
+    match ty {
+        OperandType::Reg8 | OperandType::UInt8 | OperandType::UInt8S | OperandType::Addr8 => 1,
+        OperandType::UInt16 | OperandType::UInt16S => 2,
+        OperandType::Reg32
+        | OperandType::UInt32
+        | OperandType::UInt32S
+        | OperandType::Addr32
+        | OperandType::Imm32 => 4,
+        OperandType::Double => 8,
+    }
+}
 
 // Encode a single instruction to its on-disk bytes (opcode + operands).
 pub fn encode_instruction(format: &BytecodeFormat, insn: &Instruction) -> Result<Vec<u8>> {

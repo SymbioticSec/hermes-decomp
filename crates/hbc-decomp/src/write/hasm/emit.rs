@@ -63,6 +63,91 @@ pub fn assemble_module(
 mod tests {
     use super::*;
     use crate::opcode::BytecodeFormat;
+    use crate::write::encode::encode_function_body;
+    use crate::write::footer::verify_footer;
+    use crate::write::testdata::{self, code, function_named, opcode_name, open, switch_targets};
+
+    // What `asm-check` does, over switches, exception handlers, escaped strings
+    // and images without a footer.
+    #[test]
+    fn every_fixture_function_survives_the_text_form() {
+        for bytes in testdata::all() {
+            assert!(verify_footer(&bytes));
+            let (file, format) = open(&bytes);
+            for id in 0..file.header.function_count {
+                let text = emit_hasm_function(&file, &format, id).unwrap();
+                let parsed = parse_hasm_with_context(&text, &format, &file)
+                    .unwrap_or_else(|e| panic!("v{} f{id}: {e}\n{text}", format.version));
+                assert_eq!(
+                    encode_function_body(&format, &parsed).unwrap(),
+                    encode_function_body(&format, &code(&file, &format, id)).unwrap(),
+                    "v{} f{id}",
+                    format.version
+                );
+            }
+        }
+    }
+
+    // A line inserted in one case of a switch moves the default and the cases
+    // after it, and nothing before it.
+    #[test]
+    fn inserting_a_line_relocates_branches_and_switch_cases() {
+        for bytes in [
+            testdata::patch_v74(),
+            testdata::patch_v96(),
+            testdata::patch_v98(),
+            testdata::patch_v99(),
+        ] {
+            let (mut file, format) = open(&bytes);
+            let id = function_named(&file, "pick");
+            let before = code(&file, &format, id);
+            let old_targets = switch_targets(&file, &format, id);
+            // The first Ret, which nothing branches to.
+            let at = before
+                .iter()
+                .find(|i| opcode_name(&format, i) == "Ret")
+                .unwrap()
+                .offset;
+            assert!(!old_targets.contains(&at));
+            let text = emit_hasm_function(&file, &format, id).unwrap();
+            let edited = text.replacen(
+                &format!("{at:04x}  Ret"),
+                &format!("LoadConstNull r0\n{at:04x}  Ret"),
+                1,
+            );
+            assert_ne!(text, edited);
+
+            let out = assemble_function_hasm(&mut file, &format, id, &edited).unwrap();
+            assert!(verify_footer(&out));
+            let (re, _) = open(&out);
+            let after = code(&re, &format, id);
+            assert_eq!(after.len(), before.len() + 1);
+            let moved = |old: u32| if old > at { old + 2 } else { old };
+            let expected: Vec<u32> = old_targets.iter().map(|&t| moved(t)).collect();
+            assert_eq!(switch_targets(&re, &format, id), expected);
+
+            let default = |body: &[crate::file::Instruction]| {
+                let switch = body
+                    .iter()
+                    .find(|i| opcode_name(&format, i).contains("Switch"))
+                    .unwrap();
+                let distance = switch.operands[2].value.as_i32().unwrap();
+                switch.offset.wrapping_add_signed(distance)
+            };
+            assert_eq!(default(&after), moved(default(&before)));
+        }
+    }
+
+    #[test]
+    fn string_ids_are_checked_against_the_table() {
+        let (file, format) = open(&testdata::patch_v96());
+        let count = file.strings.len();
+        let parse = |id: usize| {
+            parse_hasm_with_context(&format!("LoadConstString r0, {id}\n"), &format, &file)
+        };
+        assert!(parse(count - 1).is_ok());
+        assert!(parse(count).is_err());
+    }
 
     // emit -> parse -> assemble round-trip reparses and keeps the function count.
     #[test]

@@ -5,7 +5,7 @@ use crate::file::Instruction;
 use crate::opcode::{BytecodeFormat, Operand, OperandType, OperandValue};
 
 use super::encode::encode_function_body;
-use super::serialize::{build_minimal_legacy, build_minimal_modern};
+use super::serialize::{build_minimal_legacy, build_minimal_modern, check_supported_version};
 
 #[derive(Debug, Clone)]
 pub struct CreateOptions {
@@ -28,6 +28,7 @@ impl Default for CreateOptions {
 
 // Build a minimal loadable bytecode image.
 pub fn create_minimal(options: &CreateOptions) -> Result<Vec<u8>> {
+    check_supported_version(options.version)?;
     let body = if options.global_body.is_empty() {
         let format = BytecodeFormat::for_version_or_latest(options.version)?.0;
         let load = format
@@ -96,6 +97,70 @@ mod tests {
         assert_eq!(file.header.version, 96);
         assert_eq!(file.header.function_count, 1);
         assert!(!file.strings.is_empty());
+    }
+
+    #[test]
+    fn create_minimal_rejects_unsupported_versions() {
+        for version in [0, 39, 100, 500, u32::MAX] {
+            let result = create_minimal(&CreateOptions {
+                version,
+                ..Default::default()
+            });
+            assert!(matches!(result, Err(Error::Write(_))), "version {version}");
+        }
+    }
+
+    #[test]
+    fn create_minimal_covers_every_supported_version() {
+        for version in 40..=99 {
+            let bytes = create_minimal(&CreateOptions {
+                version,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("create v{version}: {e}"));
+            assert!(verify_footer(&bytes), "v{version}");
+            let file = BytecodeFile::parse_auto(&bytes).unwrap();
+            assert_eq!(file.header.version, version);
+            assert_eq!(file.header.file_length as usize, bytes.len());
+            // Callable: ProhibitInvoke is None, and no debug info is claimed.
+            assert_eq!(file.function_headers[0].flags(), 0b10, "v{version}");
+        }
+    }
+
+    // v99 shortened the large header from 37 to 36 bytes, which moves the flags.
+    #[test]
+    fn large_header_flags_sit_where_each_version_reads_them() {
+        for (version, flags_at) in [(98, 36), (99, 35)] {
+            let bytes = create_minimal(&CreateOptions {
+                version,
+                ..Default::default()
+            })
+            .unwrap();
+            let large = u32::from_le_bytes(bytes[128..132].try_into().unwrap()) as usize;
+            assert_eq!(
+                &bytes[large + 32..large + flags_at],
+                &[0u8; 4][..flags_at - 32]
+            );
+            assert_eq!(bytes[large + flags_at], 0b10, "v{version}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_strings_are_stored_as_utf16() {
+        for version in [96, 99] {
+            let strings = vec!["a".to_string(), "h\u{e9}llo".into(), "z".into()];
+            let bytes = create_minimal(&CreateOptions {
+                version,
+                global_body: Vec::new(),
+                strings: strings.clone(),
+            })
+            .unwrap();
+            let file = BytecodeFile::parse_auto(&bytes).unwrap();
+            let read: Vec<_> = file.strings.iter().map(|s| s.value.clone()).collect();
+            assert_eq!(read, strings);
+            assert!(file.strings[1].is_utf16);
+            assert!(!file.strings[2].is_utf16);
+        }
     }
 
     // Modern create builds an overflowed global with an out-of-line large header.

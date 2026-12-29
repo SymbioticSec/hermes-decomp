@@ -1,269 +1,445 @@
-// Inject a stub into a function body: a runtime no-op pad, or a real
+// Inject a stub in front of a function body: a runtime no-op, or a real
 // print(<function name>) prologue for entry logging.
+//
+// The original body follows the stub unchanged, so its branches still hold;
+// `rewrite_function` moves the exception table and jump tables along with it.
 
 use crate::error::{Error, Result};
 use crate::file::{BytecodeFile, Instruction};
-use crate::format::FunctionHeader;
-use crate::opcode::BytecodeFormat;
+use crate::opcode::{BytecodeFormat, InstructionDef, Operand, OperandType, OperandValue};
 
-use crate::write::encode::encode_function_body;
-use crate::write::header_write::read_modern_large_pointer;
-use crate::write::serialize::section_offset;
+use crate::write::encode::instruction_length;
+use crate::write::header_write::{HeaderField, HeaderLocation};
 
-use super::functions::patch_function_body;
+use super::functions::{highest_register, lay_out, rewrite_function, FunctionEdit, OffsetMap};
 use super::PatchOptions;
 
-// Reserve room for the injected `print(name)` call: r0..r3 plus the outgoing call
-// frame Hermes lays out above frame_size. A compiled leaf `print("x")` uses about
-// frame_size 11, so bump by eight over a four register floor.
-fn log_frame_size(current: u32) -> u32 {
-    current.max(4) + 8
-}
+// Registers a call needs at the very end of the caller's frame, on top of `this`
+// and the arguments (StackFrameLayout::CallerExtraRegistersAtEnd). Modern Hermes
+// uses 7 and legacy 6; assuming one too many only leaves a register unused.
+const CALL_FRAME_REGISTERS: u32 = 7;
+// Registers of the log stub: the print function, undefined, the message.
+const STUB_REGISTERS: u32 = 3;
+// What `print(message)` passes: `this` and the message.
+const STUB_CALL_ARGS: u32 = 2;
 
-// Modern functions keep frame_size and the read cache count in the out-of-line
-// large header (overflowed) or packed in the 12-byte small header (not
-// overflowed). Patch them in `raw_bytes` before the resize splice, which copies
-// those bytes verbatim, so the runtime allocates the registers the log call needs.
-// Returns the read cache slot index to use for the injected TryGetById.
-fn reserve_modern_log_regs(file: &mut BytecodeFile, function_id: u32) -> Result<u32> {
-    let (frame_now, cache_now) = match file.function_headers.get(function_id as usize) {
-        Some(FunctionHeader::Modern(m)) => (m.frame_size, m.read_cache_size as u32),
-        _ => return Err(Error::Write("inject log: not a modern function".into())),
-    };
-    if cache_now + 1 > u8::MAX as u32 {
-        return Err(Error::Write("inject log: read cache full".into()));
-    }
-    let new_frame = log_frame_size(frame_now);
-    let fh_sec = section_offset(file, "function_headers")
-        .ok_or_else(|| Error::Write("function_headers section missing".into()))?
-        as usize;
-    let slot = fh_sec + function_id as usize * 12;
-    let raw = file
-        .raw_bytes
-        .as_mut()
-        .ok_or_else(|| Error::Write("no raw_bytes".into()))?;
-    // The overflow bit lives in the small header (byte 11). For an overflowed
-    // function the parsed struct flags come from the large header instead, which
-    // does not carry the bit, so read it straight from the small header here.
-    let overflowed = raw[slot + 11] & crate::format::FLAG_OVERFLOWED != 0;
-    if overflowed {
-        // Large header layout: frame_size is the u32 at +28, read_cache_size the
-        // u8 at +32.
-        let lp = read_modern_large_pointer(&raw[slot..slot + 12])? as usize;
-        if lp + 33 > raw.len() {
-            return Err(Error::Write("inject log: large header out of range".into()));
-        }
-        raw[lp + 28..lp + 32].copy_from_slice(&new_frame.to_le_bytes());
-        raw[lp + 32] = (cache_now + 1) as u8;
-    } else {
-        // Small 12-byte header: frame_size at bits 64..72, read_cache_size at bits
-        // 72..80 (the ninth and tenth bytes).
-        raw[slot + 8] = (new_frame & 0xff) as u8;
-        raw[slot + 9] = (cache_now + 1) as u8;
-    }
-    // Keep the parsed struct in sync for any later reads in this session.
-    if let Some(FunctionHeader::Modern(m)) = file.function_headers.get_mut(function_id as usize) {
-        m.frame_size = new_frame;
-        m.read_cache_size = (cache_now + 1) as u8;
-    }
-    Ok(cache_now)
-}
-
-// Kinds of bytecode stubs we plan to inject.
+// Kinds of bytecode stubs that can be injected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectStubKind {
-    // Minimal no-op: AsyncBreakCheck if available, else leave unchanged.
+    // An instruction without effect: AsyncBreakCheck, or a jump to the next
+    // instruction in versions that predate it.
     NopPad,
-    // Prepend LoadConstUndefined; Ret path unchanged, only works if frame has room
-    // and we use same-size replace of first instruction with a longer sequence, hard.
-    // Instead: append AsyncBreakCheck before Ret when Ret is last and we grow.
+    // Call the global `print` with the function's name on every entry.
     LogEntry,
 }
 
-// Build a real `print(<function name>)` prologue and prepend it to `body`.
+// Code to put in front of a function, and the header changes it needs.
+struct Stub {
+    code: Vec<Instruction>,
+    frame_size: Option<u32>,
+    read_cache: Option<u32>,
+}
+
+fn find_opcode<'a>(format: &'a BytecodeFormat, name: &str) -> Option<&'a InstructionDef> {
+    format.definitions.iter().find(|d| d.name == name)
+}
+
+// Build an instruction from plain unsigned operands.
+fn instruction(format: &BytecodeFormat, name: &str, values: &[u32]) -> Result<Instruction> {
+    let def = find_opcode(format, name).ok_or_else(|| {
+        Error::Write(format!(
+            "inject log: HBC {} has no {name} instruction",
+            format.version
+        ))
+    })?;
+    if def.operand_types.len() != values.len() {
+        return Err(Error::Write(format!(
+            "inject log: {name} takes {} operands in HBC {}",
+            def.operand_types.len(),
+            format.version
+        )));
+    }
+    let mut operands = Vec::with_capacity(values.len());
+    for (&ty, &v) in def.operand_types.iter().zip(values) {
+        let value = match ty {
+            OperandType::Reg8 | OperandType::UInt8 | OperandType::UInt8S => {
+                u8::try_from(v).ok().map(OperandValue::U8)
+            }
+            OperandType::UInt16 | OperandType::UInt16S => {
+                u16::try_from(v).ok().map(OperandValue::U16)
+            }
+            OperandType::Reg32 | OperandType::UInt32 | OperandType::UInt32S => {
+                Some(OperandValue::U32(v))
+            }
+            _ => None,
+        }
+        .ok_or_else(|| Error::Write(format!("inject log: {name} cannot encode operand {v}")))?;
+        operands.push(Operand { ty, value });
+    }
+    Ok(Instruction {
+        offset: 0,
+        opcode: def.opcode,
+        operands,
+        length: instruction_length(def),
+    })
+}
+
+fn nop_instruction(format: &BytecodeFormat) -> Result<Instruction> {
+    if find_opcode(format, "AsyncBreakCheck").is_some() {
+        return instruction(format, "AsyncBreakCheck", &[]);
+    }
+    let jump = find_opcode(format, "Jmp")
+        .filter(|def| def.operand_types == [OperandType::Addr8])
+        .ok_or_else(|| Error::Write("inject nop: no usable instruction".into()))?;
+    let length = instruction_length(jump);
+    Ok(Instruction {
+        offset: 0,
+        opcode: jump.opcode,
+        operands: vec![Operand {
+            ty: OperandType::Addr8,
+            value: OperandValue::I8(length as i8),
+        }],
+        length,
+    })
+}
+
+// Number of arguments a call takes from the end of the frame rather than from its
+// operands, or None for every other instruction.
+fn frame_end_arguments(format: &BytecodeFormat, insn: &Instruction) -> Result<Option<u32>> {
+    let Some(def) = format.definitions.get(insn.opcode as usize) else {
+        return Ok(None);
+    };
+    let count = match def.name.as_str() {
+        "Call" | "CallLong" | "Construct" | "ConstructLong" | "CallBuiltin" | "CallBuiltinLong"
+        | "CallWithNewTarget" => insn.operands.last(),
+        "CallDirect" | "CallDirectLongIndex" => insn.operands.get(1),
+        "CallWithNewTargetLong" => {
+            return Err(Error::Write(
+                "inject log: the function makes a call whose argument count is only known \
+                 at run time, so its frame cannot be extended"
+                    .into(),
+            ))
+        }
+        _ => return Ok(None),
+    };
+    Ok(count.and_then(|operand| operand.value.as_u32()))
+}
+
+// Make room for the stub in the frame of `body`. Returns the first of
+// STUB_REGISTERS registers the body does not use, and the new frame size.
 //
-// Uses registers r0..r3 (free at entry, Hermes reads params via LoadParam, not
-// pre-loaded frame registers) and one read-cache slot. Bumps `frame_size` and
-// `highest_read_cache_index` in the function header so the runtime allocates
-// them; those edits persist because the resize path rewrites the full header.
-// Legacy, non-overflow, with a `"print"` string in the table.
+// Calls with a variable argument count find `this` and the arguments at a fixed
+// distance from the end of the frame, not through operands. Growing the frame
+// moves that window, so the registers in it have to be renumbered to move along,
+// and the stub takes the place they leave.
+fn reserve_stub_registers(
+    format: &BytecodeFormat,
+    body: &mut [Instruction],
+    frame_size: u32,
+) -> Result<(u32, u32)> {
+    let mut window: Option<u32> = None;
+    for insn in body.iter() {
+        window = window.max(frame_end_arguments(format, insn)?);
+    }
+    let Some(arguments) = window else {
+        let first = highest_register(body).map_or(0, |r| r.saturating_add(1));
+        let needed = first.saturating_add(STUB_REGISTERS + STUB_CALL_ARGS + CALL_FRAME_REGISTERS);
+        return Ok((first, frame_size.max(needed)));
+    };
+
+    let first = frame_size.saturating_sub(CALL_FRAME_REGISTERS.saturating_add(arguments));
+    // The stub's own call must not overwrite the stub's registers either.
+    let grow = STUB_REGISTERS.max((STUB_REGISTERS + STUB_CALL_ARGS).saturating_sub(arguments));
+    for operand in body.iter_mut().flat_map(|insn| &mut insn.operands) {
+        match (operand.ty, &mut operand.value) {
+            (OperandType::Reg8, OperandValue::U8(r)) if u32::from(*r) >= first => {
+                *r = u8::try_from(u32::from(*r) + grow).map_err(|_| {
+                    Error::Write("inject log: the function has no registers left".into())
+                })?;
+            }
+            (OperandType::Reg32, OperandValue::U32(r)) if *r >= first => {
+                *r = r.saturating_add(grow);
+            }
+            _ => {}
+        }
+    }
+    Ok((first, frame_size.saturating_add(grow)))
+}
+
+// A read cache slot the body does not use, and the header value that allocates it.
+// Slot 0 means "do not cache", which is what is left when all are taken.
+fn reserve_read_cache(current: u32, modern: bool) -> (u32, u32) {
+    // Legacy headers store the highest index in use, modern ones the slot count.
+    let next = if modern { current.max(1) } else { current + 1 };
+    if next > u32::from(u8::MAX) - u32::from(modern) {
+        (0, current)
+    } else {
+        (next, if modern { next + 1 } else { next })
+    }
+}
+
+// Build a `print(<function name>)` prologue for `body`, which is adjusted to the
+// larger frame.
 fn build_log_entry(
-    file: &mut BytecodeFile,
+    file: &BytecodeFile,
     format: &BytecodeFormat,
     function_id: u32,
-    body: &mut Vec<Instruction>,
-) -> Result<()> {
-    use crate::opcode::{Operand, OperandType, OperandValue};
-
-    let opc = |name: &str| {
-        format
-            .definitions
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.opcode)
-    };
-    let (Some(op_ggo), Some(op_try), Some(op_lcu), Some(op_lcs), Some(op_call2)) = (
-        opc("GetGlobalObject"),
-        opc("TryGetById"),
-        opc("LoadConstUndefined"),
-        opc("LoadConstString"),
-        opc("Call2"),
-    ) else {
-        return Err(Error::Write(
-            "inject log: required opcodes unavailable for this bytecode version".into(),
-        ));
-    };
-
+    body: &mut [Instruction],
+) -> Result<Stub> {
+    // The VM looks globals up by symbol and only has symbols for identifiers.
     let print_id = file
         .strings
         .iter()
-        .position(|s| s.value == "print")
+        .position(|s| s.is_identifier && s.value == "print")
+        .or_else(|| file.strings.iter().position(|s| s.value == "print"))
         .ok_or_else(|| {
             Error::Write("inject log: no \"print\" string in the table to build a log call".into())
         })? as u32;
 
-    // Read this function's name string id, then reserve the frame registers and a
-    // read cache slot the log call needs. Legacy stores these in the small header
-    // struct; modern keeps them in the large or small header raw bytes.
-    let (msg_id, cache_idx) = match file.function_headers.get(function_id as usize) {
-        Some(FunctionHeader::Legacy(leg)) => {
-            if leg.flags & crate::format::FLAG_OVERFLOWED != 0 {
-                return Err(Error::Write(
-                    "inject log: overflowed (large) legacy function headers not yet supported"
-                        .into(),
-                ));
-            }
-            let msg = leg.function_name;
-            let cache = leg.highest_read_cache_index;
-            if cache + 1 > u8::MAX as u32 {
-                return Err(Error::Write("inject log: read cache full".into()));
-            }
-            let leg = match file.function_headers.get_mut(function_id as usize) {
-                Some(FunctionHeader::Legacy(l)) => l,
-                _ => unreachable!(),
-            };
-            leg.highest_read_cache_index = cache + 1;
-            leg.frame_size = log_frame_size(leg.frame_size);
-            (msg, cache)
-        }
-        Some(FunctionHeader::Modern(m)) => {
-            let msg = m.function_name;
-            let cache = reserve_modern_log_regs(file, function_id)?;
-            (msg, cache)
-        }
-        None => {
-            return Err(Error::Write(format!("invalid function id {function_id}")));
-        }
-    };
-    if print_id > u16::MAX as u32 || msg_id > u16::MAX as u32 {
-        return Err(Error::Write(
-            "inject log: string id too large for short LoadConstString".into(),
-        ));
-    }
+    let raw = file
+        .raw_bytes
+        .as_deref()
+        .ok_or_else(|| Error::Write("no raw_bytes".into()))?;
+    let header = HeaderLocation::locate(file, raw, function_id)?;
+    let name_id = file.function_headers[function_id as usize].function_name();
+    let (first, frame_size) =
+        reserve_stub_registers(format, body, header.get(raw, HeaderField::FrameSize)?)?;
+    let (cache, read_cache) =
+        reserve_read_cache(header.get(raw, HeaderField::ReadCache)?, header.is_modern());
 
-    let reg = |r: u8| Operand {
-        ty: OperandType::Reg8,
-        value: OperandValue::U8(r),
+    let is_short = |id: u32| id <= u32::from(u16::MAX);
+    let get_global = if is_short(print_id) {
+        "TryGetById"
+    } else {
+        "TryGetByIdLong"
     };
-    let u8v = |v: u8| Operand {
-        ty: OperandType::UInt8,
-        value: OperandValue::U8(v),
+    let load_string = if is_short(name_id) {
+        "LoadConstString"
+    } else {
+        "LoadConstStringLongIndex"
     };
-    let u16v = |v: u16| Operand {
-        ty: OperandType::UInt16,
-        value: OperandValue::U16(v),
-    };
-    let mk = |opcode: u8, operands: Vec<Operand>| Instruction {
-        offset: 0,
-        opcode,
-        operands,
-        length: 0,
-    };
-
-    // r0=global, r1=print fn, r2=this(undefined), r3=message
-    let mut seq = vec![
-        mk(op_ggo, vec![reg(0)]),
-        mk(
-            op_try,
-            vec![reg(1), reg(0), u8v(cache_idx as u8), u16v(print_id as u16)],
-        ),
-        mk(op_lcu, vec![reg(2)]),
-        mk(op_lcs, vec![reg(3), u16v(msg_id as u16)]),
-        mk(op_call2, vec![reg(0), reg(1), reg(2), reg(3)]),
+    let (print, this, message) = (first, first.saturating_add(1), first.saturating_add(2));
+    let code = vec![
+        instruction(format, "GetGlobalObject", &[print])?,
+        instruction(format, get_global, &[print, print, cache, print_id])?,
+        instruction(format, "LoadConstUndefined", &[this])?,
+        instruction(format, load_string, &[message, name_id])?,
+        instruction(format, "Call2", &[print, print, this, message])?,
     ];
-
-    // Keep the injected size a multiple of 4 so downstream functions shift by a
-    // 4-aligned delta and their SwitchImm jump tables stay aligned. Pad with the
-    // 1-byte AsyncBreakCheck (a runtime no-op) when available.
-    if let Some(op_abc) = opc("AsyncBreakCheck") {
-        let injected_len = encode_function_body(format, &seq)?.len();
-        let pad = (4 - injected_len % 4) % 4;
-        for _ in 0..pad {
-            seq.push(mk(op_abc, vec![]));
-        }
-    }
-
-    for (i, ins) in seq.into_iter().enumerate() {
-        body.insert(i, ins);
-    }
-    Ok(())
+    Ok(Stub {
+        code,
+        frame_size: Some(frame_size),
+        read_cache: Some(read_cache),
+    })
 }
 
-// Inject a stub into a function body, then serialize.
-//
-// LogEntry injects a real `print(<function name>)` prologue (resize path).
-// Prefer functions without overflow.
+// Inject a stub in front of a function body, then serialize.
 pub fn inject_stub(
     file: &mut BytecodeFile,
     format: &BytecodeFormat,
     function_id: u32,
     kind: InjectStubKind,
-    options: &PatchOptions,
+    _options: &PatchOptions,
 ) -> Result<Vec<u8>> {
-    let mut body = file.decode_function_instructions(format, function_id)?;
-    match kind {
-        InjectStubKind::NopPad => {
-            // Find AsyncBreakCheck opcode by name if present; else no-op success with identity.
-            if let Some(op) = format
-                .definitions
-                .iter()
-                .find(|d| d.name == "AsyncBreakCheck")
-                .map(|d| d.opcode)
-            {
-                // Insert before final Ret if present
-                let insert_at = body
-                    .iter()
-                    .rposition(|i| {
-                        format
-                            .definitions
-                            .get(i.opcode as usize)
-                            .map(|d| d.name == "Ret")
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(body.len());
-                body.insert(
-                    insert_at,
-                    Instruction {
-                        offset: 0,
-                        opcode: op,
-                        operands: vec![],
-                        length: 1,
-                    },
-                );
-            }
-        }
-        InjectStubKind::LogEntry => {
-            build_log_entry(file, format, function_id, &mut body)?;
-        }
-    }
-    // Recompute offsets in the instruction list for encode (encode ignores insn.offset).
-    patch_function_body(file, format, function_id, &body, options)
+    let old = file.decode_function_instructions(format, function_id)?;
+    let mut body = old.clone();
+    let stub = match kind {
+        InjectStubKind::NopPad => Stub {
+            code: vec![nop_instruction(format)?],
+            frame_size: None,
+            read_cache: None,
+        },
+        InjectStubKind::LogEntry => build_log_entry(file, format, function_id, &mut body)?,
+    };
+    let stub_size: u32 = stub.code.iter().map(|insn| insn.length).sum();
+    let mut new_body = stub.code;
+    new_body.append(&mut body);
+    rewrite_function(
+        file,
+        format,
+        function_id,
+        FunctionEdit {
+            old: &old,
+            body: lay_out(format, new_body)?,
+            map: OffsetMap::Prepended(stub_size),
+            frame_size: stub.frame_size,
+            read_cache: stub.read_cache,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write::encode::encode_function_body;
     use crate::write::footer::verify_footer;
+    use crate::write::testdata::{
+        self, code, function_named, handler_offsets, opcode_name, open, switch_targets,
+    };
+
+    fn inject(
+        file: &mut BytecodeFile,
+        format: &BytecodeFormat,
+        id: u32,
+        kind: InjectStubKind,
+    ) -> Result<Vec<u8>> {
+        inject_stub(file, format, id, kind, &PatchOptions::default())
+    }
+
+    // Every offset that addresses a function's code has to move with it, for every
+    // function: with handlers, integer and string switches, a shared body, a large
+    // header.
+    #[test]
+    fn a_stub_moves_handlers_and_jump_tables_and_nothing_else() {
+        for bytes in testdata::all() {
+            let (original, format) = open(&bytes);
+            for id in 0..original.header.function_count {
+                for kind in [InjectStubKind::NopPad, InjectStubKind::LogEntry] {
+                    let what = format!("v{} f{id} {kind:?}", format.version);
+                    let mut file = original.clone();
+                    let out = inject(&mut file, &format, id, kind)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(verify_footer(&out), "{what}");
+                    let (re, _) = open(&out);
+
+                    let before = code(&original, &format, id);
+                    let after = code(&re, &format, id);
+                    let stub = after.len() - before.len();
+                    let delta = after[stub].offset;
+                    assert!(delta > 0, "{what}");
+                    for (old, new) in before.iter().zip(&after[stub..]) {
+                        assert_eq!(old.opcode, new.opcode, "{what}");
+                        assert_eq!(old.offset + delta, new.offset, "{what}");
+                    }
+
+                    let moved = |offsets: Vec<u32>| -> Vec<u32> {
+                        offsets.into_iter().map(|offset| offset + delta).collect()
+                    };
+                    assert_eq!(
+                        handler_offsets(&re, id),
+                        moved(handler_offsets(&original, id)),
+                        "{what}"
+                    );
+                    assert_eq!(
+                        switch_targets(&re, &format, id),
+                        moved(switch_targets(&original, &format, id)),
+                        "{what}"
+                    );
+
+                    for other in (0..original.header.function_count).filter(|&o| o != id) {
+                        assert_eq!(
+                            encode_function_body(&format, &code(&re, &format, other)).unwrap(),
+                            encode_function_body(&format, &code(&original, &format, other))
+                                .unwrap(),
+                            "{what}: function {other}"
+                        );
+                        assert_eq!(
+                            re.function_headers[other as usize].frame_size(),
+                            original.function_headers[other as usize].frame_size(),
+                            "{what}: function {other}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // `many` passes arguments through the end of its frame. They have to keep
+    // their distance from it when the frame grows.
+    #[test]
+    fn call_arguments_stay_at_the_end_of_the_frame() {
+        for bytes in testdata::all() {
+            let (original, format) = open(&bytes);
+            let mut file = original.clone();
+            let id = function_named(&original, "many");
+            let out = inject(&mut file, &format, id, InjectStubKind::LogEntry).unwrap();
+            let (re, _) = open(&out);
+
+            let old_frame = original.function_headers[id as usize].frame_size();
+            let new_frame = re.function_headers[id as usize].frame_size();
+            assert!(new_frame >= old_frame + STUB_REGISTERS);
+
+            let before = code(&original, &format, id);
+            let after = code(&re, &format, id);
+            let (stub, body) = after.split_at(after.len() - before.len());
+            let arguments = before
+                .iter()
+                .find_map(|i| frame_end_arguments(&format, i).unwrap())
+                .expect("a call through the frame");
+            let window = old_frame - CALL_FRAME_REGISTERS - arguments;
+            let registers = |body: &[Instruction]| -> Vec<u32> {
+                body.iter()
+                    .flat_map(|i| &i.operands)
+                    .filter(|o| o.ty == OperandType::Reg8)
+                    .map(|o| o.value.as_u32().unwrap())
+                    .collect()
+            };
+            let new_registers = registers(body);
+            assert_eq!(registers(&before).len(), new_registers.len());
+            for (old, new) in registers(&before).into_iter().zip(&new_registers) {
+                if old >= window {
+                    assert_eq!(old_frame - old, new_frame - new);
+                } else {
+                    assert_eq!(old, *new);
+                }
+            }
+
+            let stub_registers = registers(stub);
+            assert!(stub_registers.iter().all(|r| !new_registers.contains(r)));
+            // The stub's own call window must stay clear of its registers too.
+            let highest = stub_registers.iter().max().unwrap();
+            assert!(highest + STUB_CALL_ARGS + CALL_FRAME_REGISTERS < new_frame);
+        }
+    }
+
+    // A parsed large header does not carry the overflowed bit, so both the frame
+    // and the read cache used to be written to the wrong place.
+    #[test]
+    fn a_large_legacy_header_gets_the_new_frame_size() {
+        let (original, format) = open(&testdata::large_v96());
+        let id = function_named(&original, "many");
+        assert_eq!(original.function_headers[id as usize].param_count(), 131);
+        assert_eq!(original.function_headers[id as usize].frame_size(), 21);
+
+        let mut file = original.clone();
+        let out = inject(&mut file, &format, id, InjectStubKind::LogEntry).unwrap();
+        let (re, _) = open(&out);
+        let header = &re.function_headers[id as usize];
+        assert_eq!(header.param_count(), 131);
+        assert_eq!(header.frame_size(), 24);
+        let raw = HeaderLocation::locate(&re, &out, id).unwrap();
+        assert!(raw.is_overflowed());
+    }
+
+    #[test]
+    fn the_stub_does_not_reuse_a_read_cache_slot() {
+        assert_eq!(reserve_read_cache(0, false), (1, 1));
+        assert_eq!(reserve_read_cache(5, false), (6, 6));
+        assert_eq!(reserve_read_cache(255, false), (0, 255));
+        assert_eq!(reserve_read_cache(0, true), (1, 2));
+        assert_eq!(reserve_read_cache(5, true), (5, 6));
+        assert_eq!(reserve_read_cache(254, true), (254, 255));
+        assert_eq!(reserve_read_cache(255, true), (0, 255));
+    }
+
+    #[test]
+    fn a_function_out_of_registers_is_refused() {
+        let format = BytecodeFormat::for_version(96).unwrap();
+        let mut body = vec![
+            instruction(&format, "LoadConstUndefined", &[253]).unwrap(),
+            instruction(&format, "Call", &[0, 1, 2]).unwrap(),
+        ];
+        assert!(reserve_stub_registers(&format, &mut body, 255).is_err());
+    }
+
+    #[test]
+    fn versions_without_a_break_check_jump_over_nothing() {
+        let format = BytecodeFormat::for_version(60).unwrap();
+        let nop = nop_instruction(&format).unwrap();
+        assert_eq!(opcode_name(&format, &nop), "Jmp");
+        assert_eq!(nop.operands[0].value, OperandValue::I8(2));
+        assert_eq!(nop.length, 2);
+    }
 
     #[test]
     fn inject_stub_grows_and_reparses() {

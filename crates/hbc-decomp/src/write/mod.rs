@@ -10,10 +10,12 @@ pub mod header_write;
 pub mod patch;
 pub mod reloc;
 pub mod serialize;
+#[cfg(test)]
+pub(crate) mod testdata;
 
 pub use create::{create_minimal, CreateOptions};
 pub use encode::{encode_function_body, encode_instruction};
-pub use footer::{append_footer, compute_file_hash, rehash_footer, verify_footer};
+pub use footer::{append_footer, compute_file_hash, footer_len, rehash_footer, verify_footer};
 pub use hasm::{
     assemble_function_hasm, assemble_module, emit_hasm_function, parse_hasm,
     parse_hasm_with_context, HasmFunction, HasmModule,
