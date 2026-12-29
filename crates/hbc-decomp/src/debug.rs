@@ -4,6 +4,7 @@
 // - Textified callees (function call target names)
 
 use crate::error::Result;
+use crate::file::header::peek_version;
 use crate::io::ByteReader;
 use std::collections::BTreeMap;
 
@@ -58,10 +59,24 @@ impl ScopeDescriptor {
     }
 }
 
-// Parsed Hermes `DebugInfoHeader` (7 little-endian u32 fields).
+// HBC 98 and later write a 4-field `DebugInfoHeader`; HBC 96 and earlier write 7.
+// HBC 97 was never part of a release that settles it, so there the section itself
+// decides (see `has_short_header`).
+const FIRST_VERSION_WITH_SHORT_HEADER: u32 = 98;
+const LAST_VERSION_WITH_LONG_HEADER: u32 = 96;
+
+const LONG_HEADER_SIZE: u64 = 28;
+const SHORT_HEADER_SIZE: u64 = 16;
+
+// SHA-1 of the file, which follows the debug section.
+const FOOTER_SIZE: u64 = 20;
+
+// Parsed Hermes `DebugInfoHeader`: 7 little-endian u32 fields, or 4 in the short
+// form (`filename_count`, `filename_storage_size`, `file_region_count`,
+// `debug_data_size`), whose debug data is source locations only.
 //
 // The section layout is:
-//   [DebugInfoHeader (28 bytes)]
+//   [DebugInfoHeader (28 or 16 bytes)]
 //   [filename table: filename_count * 8 bytes ({offset,length}) + filename_storage_size bytes]
 //   [file regions:   file_region_count * 12 bytes]
 //   [debug data (debug_data_size bytes):
@@ -75,6 +90,7 @@ impl ScopeDescriptor {
 // root cause of issue #4 (it read the filename/region counts as offsets).
 #[derive(Debug, Clone)]
 struct DebugInfoHeader {
+    size: u64,
     filename_count: u32,
     filename_storage_size: u32,
     file_region_count: u32,
@@ -84,8 +100,76 @@ struct DebugInfoHeader {
     debug_data_size: u32,
 }
 
+impl DebugInfoHeader {
+    fn parse(section: &[u8], short: bool) -> Result<Self> {
+        let mut reader = ByteReader::new(section);
+        let filename_count = reader.read_u32()?;
+        let filename_storage_size = reader.read_u32()?;
+        let file_region_count = reader.read_u32()?;
+        if short {
+            // No scope descriptors, callees or string table: their regions are
+            // empty and sit at the end of the data.
+            let debug_data_size = reader.read_u32()?;
+            return Ok(Self {
+                size: SHORT_HEADER_SIZE,
+                filename_count,
+                filename_storage_size,
+                file_region_count,
+                scope_desc_offset: debug_data_size,
+                textified_callee_offset: debug_data_size,
+                string_table_offset: debug_data_size,
+                debug_data_size,
+            });
+        }
+        Ok(Self {
+            size: LONG_HEADER_SIZE,
+            filename_count,
+            filename_storage_size,
+            file_region_count,
+            scope_desc_offset: reader.read_u32()?,
+            textified_callee_offset: reader.read_u32()?,
+            string_table_offset: reader.read_u32()?,
+            debug_data_size: reader.read_u32()?,
+        })
+    }
+
+    // Where the debug-data blob begins, relative to the section start. Every term
+    // is bounded by header values; u64 + saturating math so a corrupt header can
+    // never overflow or index out of range.
+    fn data_start(&self) -> u64 {
+        self.size
+            + (self.filename_count as u64).saturating_mul(8)
+            + self.filename_storage_size as u64
+            + (self.file_region_count as u64).saturating_mul(12)
+    }
+
+    // Whether the section this header describes ends where the file does.
+    fn fills(&self, section: &[u8]) -> bool {
+        let end = self.data_start() + self.debug_data_size as u64;
+        let len = section.len() as u64;
+        end == len || end + FOOTER_SIZE == len
+    }
+}
+
+fn has_short_header(section: &[u8], version: u32) -> bool {
+    if version >= FIRST_VERSION_WITH_SHORT_HEADER {
+        return true;
+    }
+    if version <= LAST_VERSION_WITH_LONG_HEADER {
+        return false;
+    }
+    let fits = |short| DebugInfoHeader::parse(section, short).is_ok_and(|h| h.fills(section));
+    fits(true) && !fits(false)
+}
+
 impl DebugInfo {
+    // Parse the debug section of a whole bytecode file, taking the version from
+    // the file header. Bytes without one are read as the 7-field layout.
     pub fn parse(bytes: &[u8], debug_info_offset: u32) -> Result<Self> {
+        Self::parse_for_version(bytes, debug_info_offset, peek_version(bytes).unwrap_or(0))
+    }
+
+    pub fn parse_for_version(bytes: &[u8], debug_info_offset: u32, version: u32) -> Result<Self> {
         if debug_info_offset == 0 || debug_info_offset == u32::MAX {
             return Ok(Self::default());
         }
@@ -95,18 +179,11 @@ impl DebugInfo {
             return Ok(Self::default());
         }
 
-        let mut reader = ByteReader::new(&bytes[offset..]);
-        let header = Self::parse_header(&mut reader)?;
-
-        // Where the debug-data blob begins, relative to the section start.
-        // Every term is bounded by header values; use u64 + saturating math so
-        // a corrupt header can never overflow or index out of range.
-        let data_start = 28u64
-            + (header.filename_count as u64).saturating_mul(8)
-            + header.filename_storage_size as u64
-            + (header.file_region_count as u64).saturating_mul(12);
         let section = &bytes[offset..];
-        let Some(data) = slice_in_bounds(section, data_start, header.debug_data_size as u64) else {
+        let header = DebugInfoHeader::parse(section, has_short_header(section, version))?;
+        let Some(data) =
+            slice_in_bounds(section, header.data_start(), header.debug_data_size as u64)
+        else {
             // Header points past the file: treat as "no debug info" rather than
             // failing the whole bytecode parse.
             return Ok(Self::default());
@@ -139,18 +216,6 @@ impl DebugInfo {
         }
 
         Ok(debug_info)
-    }
-
-    fn parse_header(reader: &mut ByteReader<'_>) -> Result<DebugInfoHeader> {
-        Ok(DebugInfoHeader {
-            filename_count: reader.read_u32()?,
-            filename_storage_size: reader.read_u32()?,
-            file_region_count: reader.read_u32()?,
-            scope_desc_offset: reader.read_u32()?,
-            textified_callee_offset: reader.read_u32()?,
-            string_table_offset: reader.read_u32()?,
-            debug_data_size: reader.read_u32()?,
-        })
     }
 
     // Resolve a debug-string-table index to its name, if in range.
@@ -370,6 +435,49 @@ mod tests {
         assert_eq!(info.scope_descriptors[0].parent_offset, None);
     }
 
+    // `-g2` output of hermesc 250829098.0.19.
+    const V98_FILE: &[u8] = include_bytes!("file/parser/testdata/undefined_literal_v98.bin");
+
+    #[test]
+    fn a_v98_file_has_a_four_field_header() {
+        let offset = crate::file::BytecodeFile::parse_auto(V98_FILE)
+            .unwrap()
+            .header
+            .debug_info_offset;
+        let section = &V98_FILE[offset as usize..];
+        let short = DebugInfoHeader::parse(section, true).unwrap();
+        assert_eq!((short.filename_count, short.file_region_count), (1, 1));
+        assert!(short.fills(section));
+        // Read as 7 fields, the size comes out of the filename table.
+        assert!(!DebugInfoHeader::parse(section, false)
+            .unwrap()
+            .fills(section));
+
+        for info in [
+            DebugInfo::parse(V98_FILE, offset).unwrap(),
+            DebugInfo::parse_for_version(V98_FILE, offset, 98).unwrap(),
+        ] {
+            assert!(info.scope_descriptors.is_empty());
+            assert!(info.textified_callees.is_empty());
+            assert!(info.string_table.is_empty());
+        }
+    }
+
+    #[test]
+    fn v97_is_settled_by_the_section_itself() {
+        let offset = crate::file::BytecodeFile::parse_auto(V98_FILE)
+            .unwrap()
+            .header
+            .debug_info_offset;
+        assert!(has_short_header(&V98_FILE[offset as usize..], 97));
+
+        let (bytes, off) =
+            build_debug_section(&["a.js"], 1, &[0x7f, 0, 1, 0], &[], &[2, b'h', b'i']);
+        assert!(!has_short_header(&bytes[off as usize..], 97));
+        let info = DebugInfo::parse_for_version(&bytes, off, 97).unwrap();
+        assert_eq!(info.string_table, vec!["hi".to_string()]);
+    }
+
     // Regression for issue #4: a mis-located/short debug section (as happens on
     // v96 bundles) used to decode an absurd name count and panic in
     // Vec::with_capacity ("capacity overflow"). Parsing must now degrade to a
@@ -387,6 +495,9 @@ mod tests {
             let junk = vec![0xffu8; len];
             let _ = DebugInfo::parse(&junk, 1);
             let _ = DebugInfo::parse(&junk, len as u32);
+            for version in [97, 98, 99] {
+                let _ = DebugInfo::parse_for_version(&junk, 1, version);
+            }
         }
     }
 }

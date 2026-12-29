@@ -1,4 +1,4 @@
-use crate::debug::try_parse_debug_info;
+use crate::debug::DebugInfo;
 use crate::error::{Error, Result};
 use crate::file::structure::{ShapeTableEntry, StringKindEntry, TableEntry};
 use crate::file::{BytecodeFile, ExceptionHandler, SectionInfo};
@@ -8,6 +8,7 @@ use crate::format::{
 use crate::io::ByteReader;
 use std::collections::BTreeMap;
 
+use super::budget::DecodeBudget;
 use super::function::*;
 use super::header::*;
 use super::table::*;
@@ -62,25 +63,23 @@ fn track_section<T>(
 
 pub fn parse_auto(bytes: &[u8]) -> Result<BytecodeFile> {
     let version = peek_version(bytes)?;
-    let legacy =
-        parse_with_layout(bytes, HeaderLayout::Legacy, FunctionHeaderLayout::Legacy16).ok();
-    let modern =
-        parse_with_layout(bytes, HeaderLayout::Modern, FunctionHeaderLayout::Modern12).ok();
+    let legacy = (HeaderLayout::Legacy, FunctionHeaderLayout::Legacy16);
+    let modern = (HeaderLayout::Modern, FunctionHeaderLayout::Modern12);
+    let (expected, other) = if version >= MODERN_FUNCTION_HEADER_MIN_VERSION {
+        (modern, legacy)
+    } else {
+        (legacy, modern)
+    };
 
-    match (legacy, modern) {
-        (Some(file), None) => Ok(file),
-        (None, Some(file)) => Ok(file),
-        (Some(legacy_file), Some(modern_file)) => {
-            if version >= MODERN_FUNCTION_HEADER_MIN_VERSION {
-                Ok(modern_file)
-            } else {
-                Ok(legacy_file)
-            }
-        }
-        (None, None) => Err(Error::Parse(
-            "failed to parse bytecode file using known layouts".to_string(),
-        )),
-    }
+    // The other layout is only tried when the one the version calls for fails, so
+    // two decoded copies of the file are never held at once.
+    parse_with_layout(bytes, expected.0, expected.1).or_else(|err| {
+        parse_with_layout(bytes, other.0, other.1).map_err(|_| {
+            Error::Parse(format!(
+                "failed to parse bytecode file using known layouts: {err}"
+            ))
+        })
+    })
 }
 
 pub fn parse_with_layout(
@@ -356,16 +355,35 @@ fn parse_trailing_and_build(
         entries: None,
     });
 
-    let strings = decode_string_table(
+    // One budget for everything whose decoded size the file length does not bound.
+    let mut budget = DecodeBudget::for_input_len(bytes.len());
+    charge_parameters(&tables.function_headers, &mut budget)?;
+    charge_table_entries(
+        &buffers.big_int_table,
+        buffers.big_int_storage.len(),
+        "the bigint table",
+        &mut budget,
+    )?;
+    charge_table_entries(
+        &reg_exp_table,
+        reg_exp_storage.len(),
+        "the regexp table",
+        &mut budget,
+    )?;
+
+    let strings = decode_string_table_with_budget(
         header.string_count,
         &tables.string_kinds,
         &tables.small_string_table,
         &tables.overflow_string_table,
         &tables.string_storage,
+        &mut budget,
     )?;
 
-    let debug_info = try_parse_debug_info(bytes, header.debug_info_offset);
-    let exception_handlers = parse_exception_handlers(bytes, &tables.function_headers);
+    let debug_info =
+        DebugInfo::parse_for_version(bytes, header.debug_info_offset, header.version).ok();
+    let exception_handlers =
+        parse_exception_handlers(bytes, &tables.function_headers, &mut budget)?;
 
     Ok(BytecodeFile {
         header,
@@ -393,12 +411,36 @@ fn parse_trailing_and_build(
     })
 }
 
+// What one parameter costs downstream: a name in the signature.
+const PARAMETER_COST: usize = 32;
+
+// Charge the parameters of all functions. Each function is limited to
+// `MAX_PARAM_COUNT`, but thousands of 12-byte headers can share one large header
+// that claims that many.
+fn charge_parameters(functions: &[FunctionHeader], budget: &mut DecodeBudget) -> Result<()> {
+    for function in functions {
+        budget.charge(
+            "function parameters",
+            function.param_count() as usize * PARAMETER_COST,
+        )?;
+    }
+    Ok(())
+}
+
+// Bytes of one stored handler: start, end, target.
+const EXCEPTION_HANDLER_SIZE: usize = 12;
+
+// Handlers read for one function. A generated function can hold thousands; this
+// only stops a count that no compiler would write.
+const MAX_EXCEPTION_HANDLERS: usize = 65_536;
+
 // Parse exception handler tables for all functions from the raw bytecode bytes.
-// Uses `info_offset` from legacy function headers and `hasExceptionHandler` flag (bit 3).
+// Uses the header's `info_offset` and `hasExceptionHandler` flag (bit 3).
 fn parse_exception_handlers(
     bytes: &[u8],
     function_headers: &[FunctionHeader],
-) -> BTreeMap<u32, Vec<ExceptionHandler>> {
+    budget: &mut DecodeBudget,
+) -> Result<BTreeMap<u32, Vec<ExceptionHandler>>> {
     let mut result = BTreeMap::new();
 
     for fh in function_headers {
@@ -410,65 +452,158 @@ fn parse_exception_handlers(
         };
 
         // hasExceptionHandler = bit 3
-        if flags & FLAG_HAS_EXCEPTION_HANDLER == 0 {
-            continue;
-        }
-
-        if info_offset == 0 || info_offset >= bytes.len() {
+        if flags & FLAG_HAS_EXCEPTION_HANDLER == 0 || info_offset == 0 {
             continue;
         }
 
         // Align to 4 bytes
         let aligned = info_offset.saturating_add(3) & !3;
-        if aligned.saturating_add(4) > bytes.len() {
+        let Some(info) = bytes.get(aligned..) else {
             continue;
-        }
-
-        let mut reader = ByteReader::new(&bytes[aligned..]);
-
-        // Read handler count (u32)
-        let count = match reader.read_u32() {
-            Ok(c) => c,
-            Err(_) => continue,
+        };
+        let mut reader = ByteReader::new(info);
+        let Ok(declared) = reader.read_u32() else {
+            continue;
         };
 
-        if count == 0 || count > 1000 {
-            // Sanity check, more than 1000 handlers is suspicious
-            continue;
-        }
+        let count = (declared as usize)
+            .min(reader.remaining() / EXCEPTION_HANDLER_SIZE)
+            .min(MAX_EXCEPTION_HANDLERS);
+        // Functions can point at the same table, so its size in the file does not
+        // bound what is decoded from it.
+        budget.charge("exception handlers", count * EXCEPTION_HANDLER_SIZE)?;
 
-        let mut handlers = Vec::with_capacity(count as usize);
-        let mut valid = true;
-
+        let bytecode_size = fh.bytecode_size_in_bytes();
+        let mut handlers = Vec::with_capacity(count);
         for _ in 0..count {
-            let start = match reader.read_u32() {
-                Ok(v) => v,
-                Err(_) => {
-                    valid = false;
-                    break;
-                }
+            let handler = ExceptionHandler {
+                start: reader.read_u32()?,
+                end: reader.read_u32()?,
+                target: reader.read_u32()?,
             };
-            let end = match reader.read_u32() {
-                Ok(v) => v,
-                Err(_) => {
-                    valid = false;
-                    break;
-                }
-            };
-            let target = match reader.read_u32() {
-                Ok(v) => v,
-                Err(_) => {
-                    valid = false;
-                    break;
-                }
-            };
-            handlers.push(ExceptionHandler { start, end, target });
+            // An empty or inverted range protects nothing, and a target outside
+            // the function cannot be jumped to. Drop that entry, not the table.
+            if handler.start < handler.end && handler.target < bytecode_size {
+                handlers.push(handler);
+            }
         }
 
-        if valid && !handlers.is_empty() {
+        if handlers.len() < declared as usize {
+            log::debug!(
+                "[parser] function {func_id}: kept {} of {declared} exception handlers",
+                handlers.len()
+            );
+        }
+        if !handlers.is_empty() {
             result.insert(func_id, handlers);
         }
     }
 
-    result
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::LegacyFunctionHeader;
+
+    const TABLE_OFFSET: u32 = 4;
+
+    fn function(function_id: u32, bytecode_size_in_bytes: u32) -> FunctionHeader {
+        FunctionHeader::Legacy(LegacyFunctionHeader {
+            function_id,
+            offset: 0,
+            param_count: 1,
+            bytecode_size_in_bytes,
+            function_name: 0,
+            info_offset: TABLE_OFFSET,
+            frame_size: 0,
+            environment_size: 0,
+            highest_read_cache_index: 0,
+            highest_write_cache_index: 0,
+            flags: FLAG_HAS_EXCEPTION_HANDLER,
+        })
+    }
+
+    // A handler table at `TABLE_OFFSET` that announces `declared` entries.
+    fn table(declared: u32, entries: &[[u32; 3]]) -> Vec<u8> {
+        let mut bytes = vec![0u8; TABLE_OFFSET as usize];
+        bytes.extend_from_slice(&declared.to_le_bytes());
+        for value in entries.iter().flatten() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn starts(bytes: &[u8], bytecode_size: u32) -> Vec<u32> {
+        let mut budget = DecodeBudget::for_input_len(bytes.len());
+        parse_exception_handlers(bytes, &[function(0, bytecode_size)], &mut budget)
+            .unwrap()
+            .remove(&0)
+            .unwrap_or_default()
+            .iter()
+            .map(|h| h.start)
+            .collect()
+    }
+
+    #[test]
+    fn a_function_can_have_more_than_a_thousand_handlers() {
+        let entries: Vec<[u32; 3]> = (0..1001).map(|i| [i, i + 1, i + 1]).collect();
+        assert_eq!(starts(&table(1001, &entries), 2000).len(), 1001);
+    }
+
+    #[test]
+    fn a_malformed_handler_is_dropped_alone() {
+        let bytes = table(
+            5,
+            &[
+                [0, 10, 20],  // valid
+                [30, 20, 40], // inverted
+                [5, 5, 40],   // empty
+                [1, 2, 100],  // target past the end
+                [50, 60, 70], // valid
+            ],
+        );
+        assert_eq!(starts(&bytes, 100), [0, 50]);
+    }
+
+    #[test]
+    fn a_count_past_the_end_of_the_file_reads_what_is_there() {
+        assert_eq!(starts(&table(u32::MAX, &[[0, 10, 20]]), 100), [0]);
+        assert!(starts(&table(3, &[]), 100).is_empty());
+    }
+
+    #[test]
+    fn functions_sharing_one_table_hit_the_budget() {
+        let bytes = table(2, &[[0, 10, 20], [10, 20, 30]]);
+        let functions: Vec<_> = (0..10).map(|id| function(id, 100)).collect();
+        let parse = |limit| {
+            parse_exception_handlers(&bytes, &functions, &mut DecodeBudget::with_limit(limit))
+        };
+        assert_eq!(parse(10 * 24).unwrap().len(), 10);
+        assert!(matches!(parse(5 * 24), Err(Error::Parse(_))));
+    }
+
+    #[test]
+    fn functions_claiming_many_parameters_hit_the_budget() {
+        let mut huge = function(0, 0);
+        if let FunctionHeader::Legacy(h) = &mut huge {
+            h.param_count = u32::MAX;
+        }
+        // One such function is merely clamped.
+        let one = DecodeBudget::for_input_len(0);
+        charge_parameters(std::slice::from_ref(&huge), &mut one.clone()).unwrap();
+        assert!(charge_parameters(&vec![huge; 1000], &mut one.clone()).is_err());
+    }
+
+    #[test]
+    fn a_file_no_layout_accepts_reports_why() {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[..8].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[8..12].copy_from_slice(&96u32.to_le_bytes());
+        // function_count, with no function headers behind it.
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        let message = parse_auto(&bytes).unwrap_err().to_string();
+        assert!(message.contains("unexpected end of file"), "{message}");
+    }
 }

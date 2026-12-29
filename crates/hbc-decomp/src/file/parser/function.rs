@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::format::{
     BytecodeHeader, FunctionHeader, FunctionHeaderLayout, LegacyFunctionHeader,
-    ModernFunctionHeader, FLAG_OVERFLOWED,
+    ModernFunctionHeader, FIRST_VERSION_WITH_SHORT_LARGE_HEADER, FLAG_OVERFLOWED,
 };
 use crate::io::ByteReader;
 
@@ -101,8 +101,8 @@ pub fn parse_function_headers(
                 //   non_ptr_reg_count       : (59,  5)
                 //   frame_size              : (64,  8)
                 //   read_cache_size         : (72,  8)
-                //   write_cache_size        : (80,  6)
-                //   num_cache_new_object    : (86,  1)
+                //   write_cache_size        : (80,  6), v99+: (80, 7)
+                //   num_cache_new_object    : (86,  1), v99+: absent
                 //   private_name_cache_size : (87,  1)
                 //   flags                   : (88,  8)
                 let offset = (raw & ((1u128 << 25) - 1)) as u32;
@@ -114,21 +114,24 @@ pub fn parse_function_headers(
                 let non_ptr_reg_count = ((raw >> 59) & ((1u128 << 5) - 1)) as u32;
                 let frame_size = ((raw >> 64) & 0xff) as u32;
                 let read_cache_size = ((raw >> 72) & 0xff) as u8;
-                // tooling-eval local patch: v99 has WriteCacheSize:7 (bits 80-86) and
-                // no NumCacheNewObject bit; v97/98 use 6 + 1.
-                let (write_cache_size, num_cache_new_object) = if header.version >= 99 {
-                    (((raw >> 80) & 0x7f) as u8, 0u8)
-                } else {
-                    (((raw >> 80) & 0x3f) as u8, ((raw >> 86) & 0x1) as u8)
-                };
+                let (write_cache_size, num_cache_new_object) =
+                    if header.version >= FIRST_VERSION_WITH_SHORT_LARGE_HEADER {
+                        (((raw >> 80) & 0x7f) as u8, 0u8)
+                    } else {
+                        (((raw >> 80) & 0x3f) as u8, ((raw >> 86) & 0x1) as u8)
+                    };
                 let private_name_cache_size = ((raw >> 87) & 0x1) as u8;
                 let flags = ((raw >> 88) & 0xff) as u8;
 
                 if flags & FLAG_OVERFLOWED != 0 {
                     let large_offset = ((function_name as u64) << MODERN_LARGE_OFFSET_SHIFT)
                         | (offset as u64 & MODERN_LARGE_OFFSET_MASK);
-                    let large_header =
-                        parse_large_header_modern(reader, large_offset as usize, function_id, header.version)?;
+                    let large_header = parse_large_header_modern(
+                        reader,
+                        large_offset as usize,
+                        function_id,
+                        header.version,
+                    )?;
                     reader.seek(current_pos + 12)?;
                     FunctionHeader::Modern(large_header)
                 } else {
@@ -204,11 +207,13 @@ fn parse_large_header_modern(
         frame_size: reader.read_u32()?,
         read_cache_size: reader.read_u8()?,
         write_cache_size: reader.read_u8()?,
-        // tooling-eval local patch: HBC v99 dropped NumCacheNewObject from the
-        // large FunctionHeader (8 x u32 + ReadCache, WriteCache, PrivateNameCache,
-        // flags = 36 bytes; see hermes-v260318099.0.4 BytecodeFileFormat.h).
-        // Reading the v97/98 byte here shifted flags and the info section by 1.
-        num_cache_new_object: if version >= 99 { 0 } else { reader.read_u8()? },
+        // Absent from v99 on. Reading the v97/98 byte there shifted the flags and
+        // the info section by one.
+        num_cache_new_object: if version >= FIRST_VERSION_WITH_SHORT_LARGE_HEADER {
+            0
+        } else {
+            reader.read_u8()?
+        },
         private_name_cache_size: reader.read_u8()?,
         flags: reader.read_u8()?,
         info_offset: 0,
@@ -223,4 +228,70 @@ fn parse_large_header_modern(
 
     reader.seek(current)?;
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::parser::header::{parse_modern_header, MAGIC};
+
+    // Modern header claiming one function, for `version`.
+    fn header(version: u32) -> BytecodeHeader {
+        let mut fields = vec![0u8; 128];
+        fields[8..12].copy_from_slice(&1u32.to_le_bytes()); // function_count
+        parse_modern_header(&mut ByteReader::new(&fields), version, MAGIC, [0; 20]).unwrap()
+    }
+
+    fn only_header(bytes: &[u8], version: u32) -> ModernFunctionHeader {
+        let mut parsed =
+            parse_function_headers(&mut ByteReader::new(bytes), &header(version)).unwrap();
+        assert_eq!(parsed.len(), 1);
+        match parsed.remove(0) {
+            FunctionHeader::Modern(h) => h,
+            FunctionHeader::Legacy(_) => panic!("expected a modern header"),
+        }
+    }
+
+    #[test]
+    fn small_header_cache_bits_depend_on_the_version() {
+        let mut bytes = [0u8; 12];
+        // Byte 10: write cache size, then the private name cache bit.
+        bytes[10] = 0b1100_0001;
+        let v98 = only_header(&bytes, 98);
+        assert_eq!(v98.write_cache_size, 1);
+        assert_eq!(v98.num_cache_new_object, 1);
+        assert_eq!(v98.private_name_cache_size, 1);
+        let v99 = only_header(&bytes, 99);
+        assert_eq!(v99.write_cache_size, 0x41);
+        assert_eq!(v99.num_cache_new_object, 0);
+        assert_eq!(v99.private_name_cache_size, 1);
+    }
+
+    #[test]
+    fn large_header_is_one_byte_shorter_from_v99() {
+        // An overflowed small header pointing at a large header at offset 12.
+        let small = {
+            let mut b = [0u8; 12];
+            b[0] = 12;
+            b[11] = FLAG_OVERFLOWED;
+            b
+        };
+        for (version, tail) in [
+            (98u32, vec![1u8, 2, 3, 4, FLAG_OVERFLOWED]),
+            (99, vec![1, 2, 4, FLAG_OVERFLOWED]),
+        ] {
+            let mut bytes = small.to_vec();
+            for field in 0..8u32 {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            bytes.extend_from_slice(&tail);
+            let info_offset = (bytes.len() as u32 + 3) & !3;
+            let h = only_header(&bytes, version);
+            assert_eq!((h.read_cache_size, h.write_cache_size), (1, 2));
+            assert_eq!(h.num_cache_new_object, if version == 98 { 3 } else { 0 });
+            assert_eq!(h.private_name_cache_size, 4);
+            assert_eq!(h.flags, FLAG_OVERFLOWED);
+            assert_eq!(h.info_offset, info_offset);
+        }
+    }
 }
