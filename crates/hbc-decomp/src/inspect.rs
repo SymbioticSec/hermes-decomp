@@ -439,10 +439,12 @@ pub fn render_call_graph(
                 }
                 for n in [caller, callee] {
                     if seen_nodes.insert(n) {
-                        out.push_str(&format!(
-                            "  n{n} [label=\"{n}: {}\"];\n",
-                            fn_name(file, n).replace('"', "\\\"")
-                        ));
+                        let escaped = fn_name(file, n)
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('\n', "\\n")
+                            .replace('\r', "\\r");
+                        out.push_str(&format!("  n{n} [label=\"{n}: {escaped}\"];\n"));
                     }
                 }
                 out.push_str(&format!("  n{caller} -> n{callee};\n"));

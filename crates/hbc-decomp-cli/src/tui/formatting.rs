@@ -91,7 +91,7 @@ fn format_operand(insn: &Instruction, operand: &Operand, file: &BytecodeFile) ->
             if let Some(id) = operand.value.as_u32() {
                 if let Some(entry) = file.string_at(id) {
                     let s = escape_js_string(&entry.value);
-                    return Span::styled(format!("\"{s}\""), Style::default().fg(Color::Green));
+                    return Span::styled(s, Style::default().fg(Color::Green));
                 }
             }
             let s = format_operand_value(&operand.value);

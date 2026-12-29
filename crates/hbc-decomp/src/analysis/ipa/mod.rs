@@ -295,16 +295,29 @@ pub fn run_ipa(
         }
     }
 
-    // Detect Dead Code
+    // Detect Dead Code: reachability must follow both direct calls AND closure /
+    // function references (CreateClosure, exports, callbacks, async helpers, class
+    // methods). Walking only `analysis.graph.calls` misses closures and marks ~92%
+    // of a real React Native bundle as dead.
     let mut roots = Vec::new();
     for module in metro_registry.modules.values() {
         roots.push(module.function_id);
+        for &export_fid in module.exports.values() {
+            roots.push(export_fid);
+        }
     }
     if !roots.contains(&0) && functions.contains_key(&0) {
         roots.push(0);
     }
 
-    let reachable = analysis.graph.get_reachable_functions(&roots);
+    let mut reach_edges: BTreeMap<u32, Vec<u32>> = analysis.graph.calls.clone();
+    for (&fid, stmts) in functions {
+        let refs = collect_function_refs_in_stmts(stmts);
+        if !refs.is_empty() {
+            reach_edges.entry(fid).or_default().extend(refs);
+        }
+    }
+    let reachable = bfs_reachable(&reach_edges, &roots);
     let all_funcs: HashSet<u32> = functions.keys().cloned().collect();
     analysis.dead_code = all_funcs.difference(&reachable).cloned().collect();
 
@@ -370,4 +383,44 @@ fn param_is_referenced(stmts: &[Statement], idx: u32) -> bool {
         f.visit_statement(s);
     }
     f.found
+}
+
+fn collect_function_refs_in_stmts(stmts: &[Statement]) -> Vec<u32> {
+    use crate::ir::{Expression, Visitor};
+    struct RefCollector {
+        refs: Vec<u32>,
+    }
+    impl<'a> Visitor<'a> for RefCollector {
+        fn visit_expression(&mut self, e: &'a Expression) {
+            if let Expression::Function { id, .. } = e {
+                self.refs.push(id.0);
+            }
+            self.walk_expression(e);
+        }
+    }
+    let mut c = RefCollector { refs: Vec::new() };
+    for s in stmts {
+        c.visit_statement(s);
+    }
+    c.refs
+}
+
+fn bfs_reachable(edges: &BTreeMap<u32, Vec<u32>>, roots: &[u32]) -> HashSet<u32> {
+    let mut visited = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for &r in roots {
+        if visited.insert(r) {
+            queue.push_back(r);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(nexts) = edges.get(&curr) {
+            for &n in nexts {
+                if visited.insert(n) {
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    visited
 }

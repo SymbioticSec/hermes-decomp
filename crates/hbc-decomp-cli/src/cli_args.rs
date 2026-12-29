@@ -148,9 +148,12 @@ pub enum Command {
         /// Max dependency depth for --from-module.
         #[arg(long, default_value = "3")]
         module_depth: usize,
-        /// Disable the on-disk analysis cache (`<input>.hdcache`); always re-analyze.
+        /// Disable the on-disk analysis cache; always re-analyze.
         #[arg(long)]
         no_cache: bool,
+        /// Directory for the on-disk analysis cache (overrides HERMES_DECOMP_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
         /// Apply the names in a proposal artifact (see `cascade extract` / `cascade verify`)
         /// for the proposals this bytecode confirms. Implies --no-cache, since the cache
         /// does not key on the artifact.
@@ -185,6 +188,12 @@ pub enum Command {
         /// Emit JSON instead of the text report.
         #[arg(long)]
         json: bool,
+        /// Disable the on-disk analysis cache; always re-analyze.
+        #[arg(long)]
+        no_cache: bool,
+        /// Directory for the on-disk analysis cache (overrides HERMES_DECOMP_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
     },
     /// List all Metro modules in the bundle.
     Modules {
@@ -198,6 +207,12 @@ pub enum Command {
         /// Emit JSON instead of the text report.
         #[arg(long)]
         json: bool,
+        /// Disable the on-disk analysis cache; always re-analyze.
+        #[arg(long)]
+        no_cache: bool,
+        /// Directory for the on-disk analysis cache (overrides HERMES_DECOMP_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
     },
     /// Show embedded debug info (variable names, scope descriptors, callees).
     Debug {
@@ -227,6 +242,12 @@ pub enum Command {
         /// Don't resolve string-table indices to literals.
         #[arg(long)]
         no_strings: bool,
+        /// Disable the on-disk analysis cache; always re-analyze.
+        #[arg(long)]
+        no_cache: bool,
+        /// Directory for the on-disk analysis cache (overrides HERMES_DECOMP_CACHE_DIR).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
     },
     /// Emit a Graphviz DOT control-flow graph for a function.
     Graphviz {

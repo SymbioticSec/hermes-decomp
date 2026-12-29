@@ -305,7 +305,10 @@ fn a_constant_key_used_inside_a_loop_is_substituted() {
         js.contains(r#"["body"]"#) && js.contains(r#"["content-type"]"#),
         "the deleted keys must be the literals:\n{js}"
     );
-    assert!(!js.contains("[str"), "no undeclared strN key may remain:\n{js}");
+    assert!(
+        !js.contains("[str"),
+        "no undeclared strN key may remain:\n{js}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -329,11 +332,18 @@ fn for_of_loops_come_out_as_for_of() {
             "{v}: iterator protocol left in the output:\n{js}"
         );
         // getCap, upTo, sumAll, findFirst, firstNeg, redact.
-        assert_eq!(js.matches("for (const ").count(), 6, "{v}: six for-of loops:\n{js}");
+        assert_eq!(
+            js.matches("for (const ").count(),
+            6,
+            "{v}: six for-of loops:\n{js}"
+        );
         // firstNeg's early `return;` inside the loop must survive.
         let first_neg = js.split("function firstNeg").nth(1).expect("firstNeg");
         let first_neg = first_neg.split("function ").next().unwrap_or_default();
-        assert!(first_neg.contains("return;"), "{v}: return in the loop dropped:\n{js}");
+        assert!(
+            first_neg.contains("return;"),
+            "{v}: return in the loop dropped:\n{js}"
+        );
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -371,7 +381,11 @@ fn tracked_regression_fixtures_round_trip() {
         })
         .collect();
     cases.sort();
-    assert!(!cases.is_empty(), "no round-trip fixtures under {}", dir.display());
+    assert!(
+        !cases.is_empty(),
+        "no round-trip fixtures under {}",
+        dir.display()
+    );
     let tmp = std::env::temp_dir().join(format!("hermes-e2e-rt-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("temp dir");
     let mut failures: Vec<String> = Vec::new();
@@ -424,8 +438,14 @@ fn callbacks_in_class_methods_inside_an_iife_are_rendered() {
     let out = tmp.join("class_methods_v84.js");
     decompile(&dir.join("class_methods_v84.hbc"), &out).expect("decompile");
     let js = std::fs::read_to_string(&out).expect("output");
-    assert!(!js.contains("body not rendered"), "hole left in a class method:\n{js}");
+    assert!(
+        !js.contains("body not rendered"),
+        "hole left in a class method:\n{js}"
+    );
     assert!(js.contains("+ \"!\""), "map callback missing:\n{js}");
-    assert!(js.contains(".configure("), "forEach callback missing:\n{js}");
+    assert!(
+        js.contains(".configure("),
+        "forEach callback missing:\n{js}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

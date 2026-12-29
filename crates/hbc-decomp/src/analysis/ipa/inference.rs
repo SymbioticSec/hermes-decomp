@@ -253,11 +253,7 @@ pub fn is_generic_name(name: &str) -> bool {
         "public",
         "static",
     ];
-    if reserved.contains(&name) {
-        return true;
-    }
-
-    false
+    reserved.contains(&name)
 }
 
 #[cfg(test)]

@@ -44,7 +44,8 @@ pub struct DecompileAllParams {
     pub max_chars: usize,
 }
 
-pub const DEFAULT_MAX_CHARS: usize = 2_000_000;
+pub const DEFAULT_MAX_CHARS: usize = 500_000;
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 500_000;
 
 fn default_max_chars() -> usize {
     DEFAULT_MAX_CHARS
@@ -192,7 +193,9 @@ pub struct PatchFunctionParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateHbcParams {
-    #[schemars(description = "HBC bytecode version (legacy layout, <= 96)")]
+    #[schemars(
+        description = "HBC bytecode version (40-99; legacy layout <= 96, modern layout 97-99)"
+    )]
     pub version: u32,
     #[schemars(description = "Path to write the new minimal .hbc")]
     pub output_path: String,
@@ -219,12 +222,16 @@ pub struct DumpTableParams {
     pub json: bool,
 }
 
+fn default_callgraph_depth() -> usize {
+    3
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CallgraphParams {
     #[schemars(description = "Restrict to the subgraph reachable from this function ID")]
     pub function_id: Option<u32>,
     #[schemars(description = "Max hops from function_id (default: 3)")]
-    #[serde(default = "default_depth")]
+    #[serde(default = "default_callgraph_depth")]
     pub depth: usize,
     #[schemars(description = "Emit Graphviz DOT instead of a text edge listing (default: false)")]
     #[serde(default)]

@@ -23,12 +23,9 @@ fn warn_modern_write(file: &hbc_decomp::BytecodeFile) {
     );
     if modern {
         eprintln!(
-            "note: modern HBC v{} (version 97 or newer, 12 byte headers). String patches,\n  \
-             function body resize and stub injection are all supported and verified on a real\n  \
-             engine, including length changes, identifiers and UTF-16. Building a modern file\n  \
-             from scratch with create is not supported yet and stays legacy only.\n  \
-             To run modern output yourself, build the external verifier with\n  \
-             scripts/build/build_hermes_v98_toolchain.sh on macOS.",
+            "note: modern HBC v{} (version 97+, 12-byte headers). String patches, function body\n  \
+             edits, stub injection, and minimal `create` are supported. Resizes that cannot\n  \
+             safely relocate exception handlers or switch tables fail with an error.",
             file.header.version
         );
     }

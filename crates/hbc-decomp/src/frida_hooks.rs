@@ -55,12 +55,16 @@ pub struct FridaBundle {
     pub exports: Vec<String>,
 }
 
-// Build a Metro registry with a cheap IR pass (same idea as pipeline W2).
+// Build a Metro registry with full optimized IR so module names and exports are populated.
 pub fn build_metro_registry(file: &BytecodeFile, format: &BytecodeFormat) -> Result<MetroRegistry> {
-    let options = DecompileOptionsV2 {
-        resolve_strings: true,
-        ..DecompileOptionsV2::default()
-    };
+    if let Ok(ctx) = crate::pipeline::PipelineContext::build_with_options(
+        file,
+        format,
+        &DecompileOptionsV2::optimized(),
+    ) {
+        return Ok(ctx.registry);
+    }
+    let options = DecompileOptionsV2::optimized();
     let mut registry = MetroRegistry::new();
     let global_idx = file.header.global_code_index;
     let param_counts: std::collections::HashMap<u32, u32> = file
@@ -70,13 +74,12 @@ pub fn build_metro_registry(file: &BytecodeFile, format: &BytecodeFormat) -> Res
         .map(|(id, h)| (id as u32, h.param_count().saturating_sub(1)))
         .collect();
     let _ = build_closure_context_from_file(file, format);
-    if let Ok(stmts) = generate_ir(file, format, global_idx, &options, None, false) {
+    if let Ok(stmts) = generate_ir(file, format, global_idx, &options, None, true) {
         registry.analyze_statements_with_params(&stmts, &param_counts);
     }
-    // Collect factory IR for export analysis.
     let mut functions = BTreeMap::new();
     for module in registry.modules.values() {
-        if let Ok(stmts) = generate_ir(file, format, module.function_id, &options, None, false) {
+        if let Ok(stmts) = generate_ir(file, format, module.function_id, &options, None, true) {
             functions.insert(module.function_id, stmts);
         }
     }
@@ -168,46 +171,44 @@ var _h = globalThis.__hermesDecompHooks = globalThis.__hermesDecompHooks || {{
           self.log("[HermesHook][OVERRIDE-FAIL] " + name + ": " + e);
         }}
       }}
-      if (OPTS.useProxy && typeof Proxy !== "undefined") {{
+      // Only wrap functions and non-null objects with Proxy; primitives must use
+      // Object.defineProperty so typeof, ===, and truthiness remain intact.
+      if (OPTS.useProxy && typeof Proxy !== "undefined" && orig !== null && (typeof orig === "function" || typeof orig === "object")) {{
         try {{
-          var target = {{ value: orig }};
-          exp[name] = new Proxy(function () {{}}, {{
-            apply: function (_t, thisArg, args) {{
+          exp[name] = new Proxy(orig, {{
+            apply: function (targetFn, thisArg, args) {{
               if (OPTS.onCall) {{
-                self.log("[HermesHook][CALL] Module " + moduleId + "." + name + " args=" + JSON.stringify(args));
+                var argStr = "";
+                try {{ argStr = JSON.stringify(args); }} catch (e) {{ argStr = "[unserializable]"; }}
+                self.log("[HermesHook][CALL] Module " + moduleId + "." + name + " args=" + argStr);
                 if (OPTS.stackTrace) self.log(self.getStack());
               }}
-              if (typeof target.value === "function") return target.value.apply(thisArg, args);
-              return target.value;
+              return Reflect.apply(targetFn, thisArg, args);
             }},
-            get: function (_t, prop) {{
-              if (prop === "valueOf" || prop === Symbol.toPrimitive) return function () {{ return target.value; }};
+            get: function (targetObj, prop, receiver) {{
               if (OPTS.onAccess) self.log("[HermesHook][ACCESS] Module " + moduleId + "." + name + "." + String(prop));
-              var v = target.value;
-              if (v != null && (typeof v === "object" || typeof v === "function")) return v[prop];
-              return undefined;
+              return Reflect.get(targetObj, prop, receiver);
             }},
-            set: function (_t, prop, value) {{
-              if (OPTS.onSet) self.log("[HermesHook][SET] Module " + moduleId + "." + name);
-              if (prop === "value") target.value = value;
-              else if (target.value && typeof target.value === "object") target.value[prop] = value;
-              return true;
+            set: function (targetObj, prop, value, receiver) {{
+              if (OPTS.onSet) self.log("[HermesHook][SET] Module " + moduleId + "." + name + "." + String(prop));
+              return Reflect.set(targetObj, prop, value, receiver);
             }}
           }});
           return;
         }} catch (e) {{ /* fall through */ }}
       }}
       try {{
+        var current = orig;
         Object.defineProperty(exp, name, {{
           configurable: true,
           enumerable: true,
           get: function () {{
             if (OPTS.onAccess) self.log("[HermesHook][ACCESS] Module " + moduleId + "." + name);
-            return orig;
+            return current;
           }},
           set: function (v) {{
             if (OPTS.onSet) self.log("[HermesHook][SET] Module " + moduleId + "." + name);
-            orig = v;
+            current = v;
           }}
         }});
       }} catch (e) {{
@@ -223,17 +224,31 @@ var _h = globalThis.__hermesDecompHooks = globalThis.__hermesDecompHooks || {{
       var orig = obj[key];
       obj[key] = function () {{
         var args = Array.prototype.slice.call(arguments);
-        // Metro __d(factory, moduleId, dependencyMap) or variants
+        // Metro __d(factory, moduleId, dependencyMap[, verboseName])
         var moduleId = null;
         if (args.length >= 2 && typeof args[1] === "number") moduleId = args[1];
         else if (args.length >= 3 && typeof args[2] === "number") moduleId = args[2];
+        if (moduleId != null && self._hooks[moduleId] && typeof args[0] === "function") {{
+          var origFactory = args[0];
+          args[0] = function () {{
+            var fArgs = Array.prototype.slice.call(arguments);
+            self.log("[HermesHook][INTERCEPT] Executing factory for module " + moduleId);
+            var fRet = origFactory.apply(this, fArgs);
+            try {{
+              // Metro factory signature: (global, require, importDefault, importAll, module, exports, dependencyMap)
+              var modObj = fArgs.length >= 5 ? fArgs[4] : null;
+              var expObj = (modObj && modObj.exports) || (fArgs.length >= 6 ? fArgs[5] : null);
+              if (expObj && (typeof expObj === "object" || typeof expObj === "function")) {{
+                self.wrapExports(moduleId, expObj);
+                self._captured[moduleId] = expObj;
+              }}
+            }} catch (e) {{ self.log("[HermesHook][INTERCEPT-ERR] " + e); }}
+            return fRet;
+          }};
+        }}
         var ret = orig.apply(this, args);
-        if (moduleId != null && self._hooks[moduleId]) {{
-          self.log("[HermesHook][INTERCEPT] Intercepting module " + moduleId);
-          try {{
-            // Common shapes: factory returns exports; or module.exports mutated later.
-            if (ret && typeof ret === "object") self.wrapExports(moduleId, ret);
-          }} catch (e) {{ self.log("[HermesHook][INTERCEPT-ERR] " + e); }}
+        if (moduleId != null && self._hooks[moduleId] && ret && typeof ret === "object") {{
+          try {{ self.wrapExports(moduleId, ret); }} catch (e) {{ self.log("[HermesHook][INTERCEPT-ERR] " + e); }}
         }}
         return ret;
       }};
@@ -408,6 +423,8 @@ mod tests {
         let bundle = generate_frida_hooks(&registry, opts).unwrap();
         assert!(bundle.before_js.contains("MODULE_ID = 42"));
         assert!(bundle.before_js.contains("API_BASE"));
+        assert!(bundle.before_js.contains("var origFactory = args[0];"));
+        assert!(bundle.before_js.contains("Reflect.apply(targetFn"));
         assert!(bundle.run_sh.contains("frida"));
     }
 }

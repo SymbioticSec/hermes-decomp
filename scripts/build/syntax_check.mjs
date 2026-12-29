@@ -83,6 +83,7 @@ function check(moduleId, body) {
   }
 }
 
+let allLines = [];
 for await (const line of rl) {
   const header = /^\/\/ === Module (\d+)/.exec(line);
   if (header) {
@@ -91,9 +92,34 @@ for await (const line of rl) {
     lines = [];
     continue;
   }
-  if (id !== null) lines.push(line);
+  if (id !== null) {
+    lines.push(line);
+  } else {
+    allLines.push(line);
+  }
 }
 check(id, lines);
+
+// Fallback for standalone / non-Metro decompiled bundles that have no
+// `// === Module N` headers: parse the entire file as a JS script so syntax
+// errors are never silently skipped.
+if (checked === 0 && allLines.length > 0) {
+  checked = 1;
+  const source = allLines.join('\n');
+  try {
+    new vm.Script(source, { filename: file });
+  } catch (err) {
+    const message = String(err.message).slice(0, 100);
+    if (message.includes("Unexpected token '<'") && looksLikeJsx(source)) {
+      jsx++;
+    } else {
+      failed++;
+      const family = message.replace(/'[^']*'/g, "'X'").replace(/\d+/g, 'N');
+      families.set(family, (families.get(family) ?? 0) + 1);
+      samples.push({ moduleId: 'script', message });
+    }
+  }
+}
 
 const pct = checked === 0 ? 0 : (100 * failed) / checked;
 console.log(`modules=${checked}  parse_fail=${failed}  (${pct.toFixed(2)}%)  jsx=${jsx}`);

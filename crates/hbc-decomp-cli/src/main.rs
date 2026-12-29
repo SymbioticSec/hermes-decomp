@@ -178,8 +178,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             from_module,
             module_depth,
             no_cache,
+            cache_dir,
             cascade,
         } => {
+            // Warn when single-function-only flags are passed for full-bundle runs.
+            if function.is_none() {
+                let mut ignored = Vec::new();
+                if no_strings {
+                    ignored.push("--no-strings");
+                }
+                if no_propagate {
+                    ignored.push("--no-propagate");
+                }
+                if no_simplify {
+                    ignored.push("--no-simplify");
+                }
+                if no_structure {
+                    ignored.push("--no-structure");
+                }
+                if expand {
+                    ignored.push("--expand");
+                }
+                if !ignored.is_empty() {
+                    eprintln!(
+                        "warning: {} only apply with --function <ID> and are ignored in full-bundle mode",
+                        ignored.join(", ")
+                    );
+                }
+            }
             // Progress on stderr so long full-bundle runs are not silent.
             // Still quiet for tiny single-function dumps unless writing to a file.
             let want_progress = output.is_some() || function.is_none();
@@ -198,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     file.header.version, file.header.function_count, mb
                 );
             }
-            let cache_path = hbc_decomp::default_cache_path(&input);
+            let cache_path = resolve_cache_path(&input, &file_bytes, cache_dir.as_deref(), deep);
             let format = load_format(&file, format_args.format_version)?;
             let options = DecompileOptionsV2 {
                 resolve_strings: !no_strings,
@@ -367,15 +393,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format: format_args,
             depth,
             json,
+            no_cache,
+            cache_dir,
         } => {
             let (file, bytes) = helpers::load_file_with_bytes(&input, &format_args)?;
             let format = load_format(&file, format_args.format_version)?;
-            let cache_path = hbc_decomp::default_cache_path(&input);
+            let cache_path = (!no_cache)
+                .then(|| resolve_cache_path(&input, &bytes, cache_dir.as_deref(), false));
             commands::extract_cmd::print_module_deps(
                 &file,
                 &format,
                 &bytes,
-                &cache_path,
+                cache_path.as_deref(),
                 module,
                 depth,
                 json,
@@ -386,11 +415,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format: format_args,
             limit,
             json,
+            no_cache,
+            cache_dir,
         } => {
             let (file, bytes) = helpers::load_file_with_bytes(&input, &format_args)?;
             let format = load_format(&file, format_args.format_version)?;
-            let cache_path = hbc_decomp::default_cache_path(&input);
-            commands::extract_cmd::print_modules(&file, &format, &bytes, &cache_path, limit, json)?;
+            let cache_path = (!no_cache)
+                .then(|| resolve_cache_path(&input, &bytes, cache_dir.as_deref(), false));
+            commands::extract_cmd::print_modules(
+                &file,
+                &format,
+                &bytes,
+                cache_path.as_deref(),
+                limit,
+                json,
+            )?;
         }
         Command::Debug {
             input,
@@ -407,16 +446,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             format: format_args,
             no_strings,
+            no_cache,
+            cache_dir,
         } => {
             let (file, bytes) = helpers::load_file_with_bytes(&input, &format_args)?;
             let format = load_format(&file, format_args.format_version)?;
-            let cache_path = hbc_decomp::default_cache_path(&input);
+            let cache_path = (!no_cache)
+                .then(|| resolve_cache_path(&input, &bytes, cache_dir.as_deref(), false));
             commands::extract_cmd::run_extract(
                 &file,
                 &format,
                 &output,
                 &bytes,
-                &cache_path,
+                cache_path.as_deref(),
                 !no_strings,
             )?;
         }
@@ -593,4 +635,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn resolve_cache_path(
+    input: &std::path::Path,
+    bytes: &[u8],
+    cache_dir: Option<&std::path::Path>,
+    deep: bool,
+) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let mode = if deep { "deep" } else { "std" };
+    if let Some(dir) = cache_dir {
+        let hash = Sha256::digest(bytes);
+        let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        return dir.join(format!("{hex}-{mode}.hdcache"));
+    }
+    let base = hbc_decomp::default_cache_path(input);
+    if deep {
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("cache");
+        return base.with_file_name(format!("{stem}-deep.hdcache"));
+    }
+    base
 }

@@ -57,7 +57,7 @@ Full flags and examples → **[docs/USAGE.md](docs/USAGE.md)**.
 
 Notes:
 
-- Full-bundle `decompile` uses an on-disk **`.hdcache`** for fast reloads. Pass `--no-cache` to force.
+- Full-bundle `decompile` uses a per-user **`.hdcache`** (configurable via `HERMES_DECOMP_CACHE_DIR` or `--cache-dir`) for fast reloads. Pass `--no-cache` to force.
 - Write tools patch **bytecode / HASM**. They do **not** recompile decompiled JavaScript.
 - `decompile -o …` prints pipeline stages on **stderr**.
 

@@ -13,6 +13,20 @@ use super::bounds::{parse_globs, parse_id_ranges, truncate_at_line};
 use super::params::*;
 use super::{HermesService, LoadedFile};
 
+const MAX_HBC_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn cap_tool_output(text: String) -> String {
+    let bounded = truncate_at_line(text, MAX_TOOL_OUTPUT_CHARS);
+    if bounded.truncated {
+        format!(
+            "{}\n\n[truncated: kept {} of {} chars]",
+            bounded.text, bounded.kept_chars, bounded.total_chars
+        )
+    } else {
+        bounded.text
+    }
+}
+
 #[tool_router(router = analyze_router, vis = "pub(crate)")]
 impl HermesService {
     #[tool(
@@ -22,27 +36,53 @@ impl HermesService {
         &self,
         Parameters(params): Parameters<LoadFileParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Parsing does not go through with_file, so it gets its own large stack.
+        // Parsing does not go through with_file, so it gets its own large stack
+        // and catches panics cleanly.
         let path = params.path.clone();
-        let (bytes, file, format) = hbc_decomp::run_with_large_stack(move || {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| McpError::internal_error(format!("Failed to read file: {e}"), None))?;
-            let file = BytecodeFile::parse_auto(&bytes)
-                .map_err(|e| McpError::internal_error(format!("Failed to parse HBC: {e}"), None))?;
-            let (format, _) = BytecodeFormat::for_version_or_latest(file.header.version)
-                .map_err(|e| McpError::internal_error(format!("Unsupported version: {e}"), None))?;
-            Ok::<_, McpError>((bytes, file, format))
+        let meta = std::fs::metadata(&path)
+            .map_err(|_| McpError::invalid_params("Failed to load HBC file", None))?;
+        if !meta.is_file() {
+            return Err(McpError::invalid_params("Failed to load HBC file", None));
+        }
+        if meta.len() > MAX_HBC_FILE_BYTES {
+            return Err(McpError::invalid_params(
+                format!(
+                    "File exceeds maximum allowed size ({} MiB)",
+                    MAX_HBC_FILE_BYTES / (1024 * 1024)
+                ),
+                None,
+            ));
+        }
+        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            hbc_decomp::run_with_large_stack(move || {
+                let bytes = std::fs::read(&path)
+                    .map_err(|_| McpError::invalid_params("Failed to load HBC file", None))?;
+                let file = BytecodeFile::parse_auto(&bytes)
+                    .map_err(|_| McpError::invalid_params("Failed to load HBC file", None))?;
+                let (format, _) = BytecodeFormat::for_version_or_latest(file.header.version)
+                    .map_err(|e| {
+                        McpError::invalid_params(format!("Unsupported version: {e}"), None)
+                    })?;
+                Ok::<_, McpError>((bytes, file, format))
+            })
+        }))
+        .map_err(|p| {
+            McpError::internal_error(
+                format!(
+                    "Internal parse panic: {}",
+                    super::format_panic_payload(p.as_ref())
+                ),
+                None,
+            )
         })?;
+        let (bytes, file, format) = parsed?;
 
         let info = format!(
             "Loaded: {}\nVersion: {}\nFunctions: {}\nStrings: {}",
             params.path, file.header.version, file.header.function_count, file.header.string_count,
         );
 
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
+        let mut guard = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(LoadedFile {
             file,
             format,
@@ -120,6 +160,15 @@ impl HermesService {
         Parameters(params): Parameters<FunctionIdParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file_mut(|loaded| {
+            if params.function_id >= loaded.file.header.function_count {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Function {} not found (bundle has {} functions)",
+                        params.function_id, loaded.file.header.function_count
+                    ),
+                    None,
+                ));
+            }
             loaded.ensure_pipeline(params.deep)?;
             let pipeline = loaded.pipeline_ctx.as_ref().unwrap();
             let code = pipeline.generate_function_code(&loaded.file, params.function_id);
@@ -226,16 +275,29 @@ impl HermesService {
         Parameters(params): Parameters<XrefParams>,
     ) -> Result<CallToolResult, McpError> {
         self.with_file(|loaded| {
+            if params.query.trim().is_empty() {
+                return Err(McpError::invalid_params(
+                    "xref_search query must not be empty",
+                    None,
+                ));
+            }
             let file = &loaded.file;
             let format = &loaded.format;
-            let results = if params.kind == "function" {
-                let fid = params
-                    .query
-                    .parse::<u32>()
-                    .map_err(|_| McpError::invalid_params("Invalid function ID", None))?;
-                hbc_decomp::analysis::find_function_refs(file, format, fid)
-            } else {
-                hbc_decomp::analysis::find_string_xrefs(file, format, &params.query)
+            let results = match params.kind.as_str() {
+                "function" => {
+                    let fid = params
+                        .query
+                        .parse::<u32>()
+                        .map_err(|_| McpError::invalid_params("Invalid function ID", None))?;
+                    hbc_decomp::analysis::find_function_refs(file, format, fid)
+                }
+                "string" => hbc_decomp::analysis::find_string_xrefs(file, format, &params.query),
+                other => {
+                    return Err(McpError::invalid_params(
+                        format!("Unknown xref kind '{other}'. Valid: 'string', 'function'"),
+                        None,
+                    ));
+                }
             };
 
             let mut output = format!(
@@ -253,7 +315,9 @@ impl HermesService {
                     xref.function_id, name, xref.offset, xref.opcode
                 ));
             }
-            Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                cap_tool_output(output),
+            )]))
         })
     }
 
@@ -363,16 +427,25 @@ impl HermesService {
                         ));
                     }
                 }
-                _ => {
-                    // Default: strings
+                "strings" => {
                     for i in 0..file.header.string_count {
                         if let Some(s) = file.string_at(i) {
                             output.push_str(&format!("{}: {}\n", i, s.value));
                         }
                     }
                 }
+                other => {
+                    return Err(McpError::invalid_params(
+                        format!(
+                            "Unknown dump kind '{other}'. Valid: 'strings', 'functions', 'identifiers', 'all'"
+                        ),
+                        None,
+                    ));
+                }
             }
-            Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                cap_tool_output(output),
+            )]))
         })
     }
 
@@ -688,7 +761,9 @@ impl HermesService {
             } else {
                 hbc_decomp::dump_table(&loaded.file, kind)
             };
-            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                cap_tool_output(text),
+            )]))
         })
     }
 
@@ -708,7 +783,9 @@ impl HermesService {
                 params.dot,
             )
             .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-            Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                cap_tool_output(output),
+            )]))
         })
     }
 

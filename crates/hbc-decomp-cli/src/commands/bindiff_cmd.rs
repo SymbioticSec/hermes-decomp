@@ -147,7 +147,7 @@ fn compare_bundles(
 }
 
 fn decompile_or_error(file: &BytecodeFile, format: &BytecodeFormat, id: u32) -> String {
-    decompile_function_v2(file, format, id, &DecompileOptionsV2::default())
+    decompile_function_v2(file, format, id, &DecompileOptionsV2::optimized())
         .unwrap_or_else(|e| format!("Error: {e}"))
 }
 
@@ -179,14 +179,42 @@ fn print_report(report: &DiffReport, diff_code: bool) {
     }
 }
 
-fn build_function_map(file: &BytecodeFile) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
-    for (i, header) in file.function_headers.iter().enumerate() {
-        let name = file
-            .string_at(header.function_name())
-            .map(|e| e.value.clone())
-            .unwrap_or_else(|| format!("f{i}"));
-        map.insert(name, i as u32);
+// Build a lossless name -> function ID map. Unique names keep their plain name;
+// duplicate or anonymous names are disambiguated with their per-name ordinal
+// (`foo#2`, `<anon>#3`) so bundles with thousands of anonymous/shared names never
+// collapse onto a single map entry.
+pub(crate) fn build_function_map(file: &BytecodeFile) -> HashMap<String, u32> {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    let raw_names: Vec<String> = file
+        .function_headers
+        .iter()
+        .enumerate()
+        .map(|(i, header)| {
+            let name = file
+                .string_at(header.function_name())
+                .map(|e| e.value.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("f{i}"));
+            *totals.entry(name.clone()).or_insert(0) += 1;
+            name
+        })
+        .collect();
+
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut map = HashMap::with_capacity(raw_names.len());
+    for (i, name) in raw_names.into_iter().enumerate() {
+        let key = if totals.get(&name).copied().unwrap_or(0) > 1 {
+            let ord = seen.entry(name.clone()).or_insert(0);
+            *ord += 1;
+            if *ord == 1 {
+                name
+            } else {
+                format!("{name}#{ord}")
+            }
+        } else {
+            name
+        };
+        map.insert(key, i as u32);
     }
     map
 }
